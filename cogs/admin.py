@@ -6,7 +6,6 @@ from discord.ext import commands
 from discord import app_commands
 import logging
 import os
-import sqlite3
 from datetime import datetime, timezone
 
 from constants import EST, COLOR_SUCCESS, COLOR_ERROR, COLOR_WARNING, LITE_USER_IDS, SB_PING_ROLE_ID
@@ -39,63 +38,55 @@ class Admin(commands.Cog):
 
     admin_group = app_commands.Group(name="admin", description="Owner-only administration commands")
 
-    @admin_group.command(name="health", description="Quick diagnostics (DB, scheduler, guild allowlist)")
-    async def health(self, interaction: discord.Interaction):
-        if not self._is_owner(interaction):
-            await interaction.response.send_message("Owner only.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
-
+    async def _build_health_embed(self) -> discord.Embed:
         bot = self.bot
         db_path = getattr(getattr(bot, "db", None), "path", "")
+        allowed = sorted(getattr(bot, "allowed_guild_ids", set()) or [])
 
-        users_total = sessions_total = ended_total = 0
-        db_bytes = 0
-        wal_bytes = 0
-        shm_bytes = 0
-        channels: dict[str, int] = {}
-        ping_role_message_id: int = 0
-        quick_check: str = ""
-        table_counts: dict[str, int] = {}
-        try:
-            with sqlite3.connect(db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                users_total = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
-                sessions_total = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
-                ended_total = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
-                # Channel config (for the first allowlisted guild, if any)
-                allowed = sorted(getattr(bot, "allowed_guild_ids", set()) or [])
-                if allowed:
-                    gid = int(allowed[0])
-                    for key in ("general", "raid", "seasonal", "beacon", "ping_role_message"):
-                        row = conn.execute(
-                            "SELECT channel_id FROM channel_config WHERE guild_id=? AND channel_type=?",
-                            (gid, key),
-                        ).fetchone()
-                        if row and row["channel_id"]:
-                            if key == "ping_role_message":
-                                ping_role_message_id = int(row["channel_id"] or 0)
-                            else:
-                                channels[key] = int(row["channel_id"])
-
-                # DB integrity (fast)
-                try:
-                    qc = conn.execute("PRAGMA quick_check").fetchone()
-                    if qc and len(qc) > 0:
-                        quick_check = str(qc[0])
-                except Exception:
-                    quick_check = ""
-
-                # Growth signals (cheap counts)
-                for t in ("study_sessions", "point_transactions", "reminders", "seasonal_history"):
+        def _query_health():
+            u_tot = s_tot = e_tot = 0
+            chans: dict[str, int] = {}
+            ping_msg_id = 0
+            qc_str = ""
+            t_counts: dict[str, int] = {}
+            try:
+                with bot.db._conn() as conn:
+                    u_tot = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
+                    s_tot = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
+                    e_tot = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
+                    if allowed:
+                        gid = int(allowed[0])
+                        for key in ("general", "raid", "seasonal", "beacon", "ping_role_message"):
+                            row = conn.execute(
+                                "SELECT channel_id FROM channel_config WHERE guild_id=? AND channel_type=?",
+                                (gid, key),
+                            ).fetchone()
+                            if row and row["channel_id"]:
+                                if key == "ping_role_message":
+                                    ping_msg_id = int(row["channel_id"] or 0)
+                                else:
+                                    chans[key] = int(row["channel_id"])
                     try:
-                        c = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                        table_counts[t] = int(c or 0)
+                        qc = conn.execute("PRAGMA quick_check").fetchone()
+                        if qc and len(qc) > 0:
+                            qc_str = str(qc[0])
                     except Exception:
-                        pass
-        except Exception as e:
-            log.warning("Health check DB query failed: %s", e)
+                        qc_str = ""
+                    for t in ("study_sessions", "point_transactions", "reminders", "seasonal_history"):
+                        try:
+                            c = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                            t_counts[t] = int(c or 0)
+                        except Exception:
+                            pass
+            except Exception as e:
+                log.warning("Health check DB query failed: %s", e)
+            return u_tot, s_tot, e_tot, chans, ping_msg_id, qc_str, t_counts
 
+        users_total, sessions_total, ended_total, channels, ping_role_message_id, quick_check, table_counts = (
+            await bot.db_worker.run(_query_health)
+        )
+
+        db_bytes = wal_bytes = shm_bytes = 0
         try:
             if db_path and os.path.exists(db_path):
                 db_bytes = os.path.getsize(db_path)
@@ -128,7 +119,6 @@ class Admin(commands.Cog):
                 n /= 1024
             return f"{n:.1f} GB"
 
-        # Expected recurring jobs (helps catch scheduling regressions)
         expected = [
             "daily_reset",
             "sched_minutely",
@@ -146,7 +136,6 @@ class Admin(commands.Cog):
         ]
         missing_jobs = [jid for jid in expected if jid not in job_ids]
 
-        # Next run times for key jobs
         next_runs: dict[str, str] = {}
         try:
             for jid in ("daily_reset", "weekly_report", "raid_cycle", "hourly_cleanup"):
@@ -156,7 +145,6 @@ class Admin(commands.Cog):
         except Exception:
             pass
 
-        # Discord connectivity (gateway)
         try:
             latency_ms = int(float(getattr(bot, "latency", 0.0) or 0.0) * 1000)
         except Exception:
@@ -203,8 +191,7 @@ class Admin(commands.Cog):
                 inline=False,
             )
 
-        # SB Ping reaction role wiring
-        g = bot.get_guild(allowed_guilds[0]) if allowed_guilds else None
+        g = getattr(bot, "get_guild", lambda _gid: None)(allowed_guilds[0]) if allowed_guilds else None
         role = g.get_role(SB_PING_ROLE_ID) if g else None
         role_line = []
         if role:
@@ -232,28 +219,31 @@ class Admin(commands.Cog):
                 value="\n".join(f"- `{jid}`" for jid in missing_jobs),
                 inline=False,
             )
+        return embed
 
-        await interaction.followup.send(embed=embed, ephemeral=True)
-
-    @admin_group.command(name="status", description="Combined status: health + usage summary")
-    async def status(self, interaction: discord.Interaction):
+    @admin_group.command(name="health", description="Quick diagnostics (DB, scheduler, guild allowlist)")
+    async def health(self, interaction: discord.Interaction):
         if not self._is_owner(interaction):
             await interaction.response.send_message("Owner only.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        embed = await self._build_health_embed()
+        view = AdminDashboardView(self, interaction.user.id, active_tab="health")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
-        # Reuse the same DB-level summaries as /admin usage, but in a condensed form.
-        db_path = self.bot.db.path
-        with sqlite3.connect(db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            users_total = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
-            sessions_total = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
-            sessions_ended = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
-            last_end = conn.execute(
-                "SELECT MAX(ended_at) AS last_end FROM study_sessions WHERE ended_at IS NOT NULL"
-            ).fetchone()["last_end"]
+    async def _build_status_embed(self) -> discord.Embed:
+        def _query_status():
+            with self.bot.db._conn() as conn:
+                u_tot = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
+                s_tot = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
+                s_end = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
+                l_end = conn.execute(
+                    "SELECT MAX(ended_at) AS last_end FROM study_sessions WHERE ended_at IS NOT NULL"
+                ).fetchone()["last_end"]
+            return u_tot, s_tot, s_end, l_end
 
-        # Health embed (call into the same code path by duplicating the key lines lightly)
+        users_total, sessions_total, sessions_ended, last_end = await self.bot.db_worker.run(_query_status)
+
         sched = getattr(self.bot, "scheduler", None)
         sched_running = bool(getattr(sched, "running", False))
         try:
@@ -284,8 +274,17 @@ class Admin(commands.Cog):
             value=f"✅ {', '.join(loaded)}" + (f"\n⚠️ Missing: {', '.join(missing_core)}" if missing_core else ""),
             inline=False,
         )
+        return embed
 
-        await interaction.followup.send(embed=embed, ephemeral=True)
+    @admin_group.command(name="status", description="Combined status: health + usage summary")
+    async def status(self, interaction: discord.Interaction):
+        if not self._is_owner(interaction):
+            await interaction.response.send_message("Owner only.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        embed = await self._build_status_embed()
+        view = AdminDashboardView(self, interaction.user.id, active_tab="status")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @admin_group.command(name="ping_role_post", description="Post the SB Ping reaction-role message in this channel")
     async def ping_role_post(self, interaction: discord.Interaction):
@@ -330,48 +329,49 @@ class Admin(commands.Cog):
         (await self.bot.db_worker.run(lambda: self.bot.db.set_channel(interaction.guild_id, "ping_role_message", 0)))
         await interaction.response.send_message("✅ Cleared stored ping-role message id.", ephemeral=True)
 
-    @admin_group.command(name="usage", description="See whether anyone has used the bot yet")
-    async def usage(self, interaction: discord.Interaction):
-        if not self._is_owner(interaction):
-            await interaction.response.send_message("Owner only.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
+    async def _build_usage_embed(self) -> discord.Embed:
+        def _query_usage():
+            with self.bot.db._conn() as conn:
+                u_tot = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
+                s_tot = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
+                s_end = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
+                u_any = int(conn.execute(
+                    "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions"
+                ).fetchone()["c"] or 0)
+                u_comp = int(conn.execute(
+                    "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions WHERE ended_at IS NOT NULL"
+                ).fetchone()["c"] or 0)
+                u_5m = int(conn.execute(
+                    "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions WHERE ended_at IS NOT NULL AND duration_minutes>=5"
+                ).fetchone()["c"] or 0)
+                l_end = conn.execute(
+                    "SELECT MAX(ended_at) AS last_end FROM study_sessions WHERE ended_at IS NOT NULL"
+                ).fetchone()["last_end"]
+                rec = [dict(r) for r in conn.execute(
+                    """
+                    SELECT s.user_id, u.username,
+                           MAX(s.ended_at) AS last_end,
+                           COALESCE(SUM(CASE WHEN s.ended_at IS NOT NULL THEN s.duration_minutes END), 0) AS total_minutes
+                    FROM study_sessions s
+                    LEFT JOIN users u ON u.user_id=s.user_id
+                    WHERE s.ended_at IS NOT NULL
+                    GROUP BY s.user_id
+                    ORDER BY last_end DESC
+                    LIMIT 8
+                    """
+                ).fetchall()]
+            return u_tot, s_tot, s_end, u_any, u_comp, u_5m, l_end, rec
 
-        db_path = self.bot.db.path
-        with sqlite3.connect(db_path) as conn:
-            conn.row_factory = sqlite3.Row
-
-            users_total = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"] or 0)
-            sessions_total = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions").fetchone()["c"] or 0)
-            sessions_ended = int(conn.execute("SELECT COUNT(*) AS c FROM study_sessions WHERE ended_at IS NOT NULL").fetchone()["c"] or 0)
-
-            users_with_any_session = int(conn.execute(
-                "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions"
-            ).fetchone()["c"] or 0)
-            users_with_completed_session = int(conn.execute(
-                "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions WHERE ended_at IS NOT NULL"
-            ).fetchone()["c"] or 0)
-            users_with_5m_completed = int(conn.execute(
-                "SELECT COUNT(DISTINCT user_id) AS c FROM study_sessions WHERE ended_at IS NOT NULL AND duration_minutes>=5"
-            ).fetchone()["c"] or 0)
-
-            last_end = conn.execute(
-                "SELECT MAX(ended_at) AS last_end FROM study_sessions WHERE ended_at IS NOT NULL"
-            ).fetchone()["last_end"]
-
-            recent = [dict(r) for r in conn.execute(
-                """
-                SELECT s.user_id, u.username,
-                       MAX(s.ended_at) AS last_end,
-                       COALESCE(SUM(CASE WHEN s.ended_at IS NOT NULL THEN s.duration_minutes END), 0) AS total_minutes
-                FROM study_sessions s
-                LEFT JOIN users u ON u.user_id=s.user_id
-                WHERE s.ended_at IS NOT NULL
-                GROUP BY s.user_id
-                ORDER BY last_end DESC
-                LIMIT 8
-                """
-            ).fetchall()]
+        (
+            users_total,
+            sessions_total,
+            sessions_ended,
+            users_with_any_session,
+            users_with_completed_session,
+            users_with_5m_completed,
+            last_end,
+            recent,
+        ) = await self.bot.db_worker.run(_query_usage)
 
         embed = discord.Embed(
             title="📈 Usage report",
@@ -403,8 +403,17 @@ class Admin(commands.Cog):
             embed.add_field(name="Recent active users", value="\n".join(lines), inline=False)
         else:
             embed.add_field(name="Recent active users", value="_None_", inline=False)
+        return embed
 
-        await interaction.followup.send(embed=embed, ephemeral=True)
+    @admin_group.command(name="usage", description="See whether anyone has used the bot yet")
+    async def usage(self, interaction: discord.Interaction):
+        if not self._is_owner(interaction):
+            await interaction.response.send_message("Owner only.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        embed = await self._build_usage_embed()
+        view = AdminDashboardView(self, interaction.user.id, active_tab="usage")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @admin_group.command(name="dm_user", description="DM a user by ID (useful for User Install issues)")
     @app_commands.describe(user_id="Target user ID", message="Message to send")
@@ -630,18 +639,22 @@ class Admin(commands.Cog):
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     async def _do_wipe_db(self, interaction: discord.Interaction):
-        db_path = self.bot.db.path
         os.makedirs("backups", exist_ok=True)
         timestamp = datetime.now(EST).strftime("%Y%m%d_%H%M%S")
         (await self.bot.db_worker.run(lambda: self.bot.db.backup(f"backups/pre_wipe_{timestamp}.db")))
-        with sqlite3.connect(db_path) as conn:
-            tables = [r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()]
-            for t in tables:
-                conn.execute(f"DELETE FROM [{t}]")
-            conn.execute("DELETE FROM sqlite_sequence")
-            conn.commit()
+
+        def _wipe_tables():
+            with self.bot.db._conn() as conn:
+                tbls = [r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()]
+                for t in tbls:
+                    conn.execute(f"DELETE FROM [{t}]")
+                conn.execute("DELETE FROM sqlite_sequence")
+                conn.commit()
+            return tbls
+
+        tables = await self.bot.db_worker.run(_wipe_tables)
         (await self.bot.db_worker.run(lambda: self.bot.db.initialize()))
         await interaction.response.edit_message(
             embed=discord.Embed(
@@ -658,9 +671,12 @@ class Admin(commands.Cog):
         if not self._is_owner(interaction):
             await interaction.response.send_message("Owner only.", ephemeral=True)
             return
-        count = 0
-        with sqlite3.connect(self.bot.db.path) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+        def _count_tasks():
+            with self.bot.db._conn() as conn:
+                return conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+        count = await self.bot.db_worker.run(_count_tasks)
 
         view = _DestructiveConfirmView(self.bot, interaction.user.id, "reset_tasks")
         embed = discord.Embed(
@@ -672,11 +688,15 @@ class Admin(commands.Cog):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     async def _do_reset_tasks(self, interaction: discord.Interaction):
-        with sqlite3.connect(self.bot.db.path) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-            conn.execute("DELETE FROM tasks")
-            conn.execute("DELETE FROM sqlite_sequence WHERE name='tasks'")
-            conn.commit()
+        def _clear_tasks():
+            with self.bot.db._conn() as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+                conn.execute("DELETE FROM tasks")
+                conn.execute("DELETE FROM sqlite_sequence WHERE name='tasks'")
+                conn.commit()
+            return cnt
+
+        count = await self.bot.db_worker.run(_clear_tasks)
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="✅ Tasks Reset",
@@ -701,12 +721,73 @@ class Admin(commands.Cog):
         )
 
 
+class AdminDashboardView(discord.ui.View):
+    def __init__(self, cog: Admin, owner_id: int, active_tab: str = "health"):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.owner_id = owner_id
+        self.active_tab = active_tab
+        self._sync_styles()
+
+    def _sync_styles(self):
+        self.health_btn.style = discord.ButtonStyle.success if self.active_tab == "health" else discord.ButtonStyle.secondary
+        self.status_btn.style = discord.ButtonStyle.success if self.active_tab == "status" else discord.ButtonStyle.secondary
+        self.usage_btn.style = discord.ButtonStyle.success if self.active_tab == "usage" else discord.ButtonStyle.secondary
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Owner only.", ephemeral=True)
+            return False
+        return True
+
+    async def _render_tab(self, interaction: discord.Interaction, tab: str, *, content: str | None = None):
+        self.active_tab = tab
+        self._sync_styles()
+        if tab == "status":
+            embed = await self.cog._build_status_embed()
+        elif tab == "usage":
+            embed = await self.cog._build_usage_embed()
+        else:
+            embed = await self.cog._build_health_embed()
+        await interaction.response.edit_message(content=content, embed=embed, view=self)
+
+    @discord.ui.button(label="Health", emoji="🩺", style=discord.ButtonStyle.secondary, row=0)
+    async def health_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._render_tab(interaction, "health")
+
+    @discord.ui.button(label="Status", emoji="🧭", style=discord.ButtonStyle.secondary, row=0)
+    async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._render_tab(interaction, "status")
+
+    @discord.ui.button(label="Usage", emoji="📈", style=discord.ButtonStyle.secondary, row=0)
+    async def usage_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._render_tab(interaction, "usage")
+
+    @discord.ui.button(label="Backup DB", emoji="💾", style=discord.ButtonStyle.primary, row=0)
+    async def backup_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        timestamp = datetime.now(EST).strftime("%Y%m%d_%H%M%S")
+        dest = f"backups/study_bot_{timestamp}.db"
+        os.makedirs("backups", exist_ok=True)
+        await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.backup(dest))
+        await self._render_tab(interaction, self.active_tab, content=f"✅ **Backup saved** to `{dest}`")
+
+    @discord.ui.button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._render_tab(interaction, self.active_tab)
+
+
 class _DestructiveConfirmView(discord.ui.View):
     def __init__(self, bot, user_id: int, action: str):
         super().__init__(timeout=30)
         self.bot = bot
         self.user_id = user_id
         self.action = action
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your action.", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="Yes, I'm sure", style=discord.ButtonStyle.danger, emoji="⚠️")
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -724,6 +805,9 @@ class _DestructiveConfirmView(discord.ui.View):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn't your action.", ephemeral=True)
+            return
         await interaction.response.edit_message(
             embed=discord.Embed(description="Cancelled.", color=COLOR_WARNING),
             view=None,

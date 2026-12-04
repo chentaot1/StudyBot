@@ -19,6 +19,12 @@ The bot now uses discord.py 2.7.1 and Discord's newer interaction components:
 
 Productivity commands support server and user installs and private contexts. Administration, group Pomodoro, study planning, and server RPG commands declare server-only scopes while retaining runtime authorization checks. Database operations run on a serialized worker thread to keep disk work off Discord's event loop.
 
+### More interactive workflows
+
+The expanded interface adds interactive views for projects, tasks, study history, check-ins, reminders, rewards, badges, inventory, the shop, leaderboards, statistics, and administrator diagnostics. Depending on the screen, buttons and menus provide actions such as filtering, refreshing, editing entries, navigating to related dashboards, and starting a study session. Server-only and owner-only features retain their access checks.
+
+Several database operations now support the expanded views and aggregate information for study analytics. Existing deployments should back up their SQLite database before upgrading and run the verification commands below before restarting.
+
 ## Study and planning
 
 ### Focus sessions with a persistent history
@@ -146,7 +152,7 @@ On Windows, `setup.ps1 -Python "C:\path\to\python.exe"` builds `.venv` from the 
 
 ## Verification
 
-StudyBot is a working, self-hosted Discord bot. Automated checks cover timezone configuration and startup, along with the structural smoke check, a small database simulation, and an offline startup that loaded all 21 feature modules.
+StudyBot is a self-hosted Discord bot. The test suite includes timezone configuration, startup, and interaction checks, alongside a structural smoke check and a small database simulation.
 
 Recorded time and focus ratings are user-reported signals. Adaptive goal suggestions are rule-based, and no AI service is required. The bot is self-hosted: the operator controls its database and credentials, and Discord carries the messages and interactions.
 

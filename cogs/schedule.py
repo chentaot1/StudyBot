@@ -192,12 +192,17 @@ class Schedule(commands.Cog):
         embed.set_footer(
             text=f"Block #{block_id} • DM at the saved local start time — enable “Schedule Reminders” in /settings if needed."
         )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        updated_blocks = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_schedule(interaction.user.id)))
+        await interaction.followup.send(
+            embed=embed,
+            view=ScheduleManageView(self, interaction.user.id, updated_blocks),
+            ephemeral=True,
+        )
 
-    async def open_schedule_form(self, interaction):
+    async def open_schedule_form(self, interaction, *, edit_in_place: bool = True):
         from views.forms import ScheduleModal
         zone = await self.bot.db_worker.run(self.bot.db.get_setting, interaction.user.id, "timezone", DEFAULT_TIMEZONE)
-        await interaction.response.send_modal(ScheduleModal(self.bot, interaction.user.id, zone))
+        await interaction.response.send_modal(ScheduleModal(self.bot, interaction.user.id, zone, edit_in_place=edit_in_place))
 
     @sched.command(name="create", description="Choose study days and times in a guided form")
     async def schedule_create(self, interaction: discord.Interaction):
@@ -205,18 +210,7 @@ class Schedule(commands.Cog):
 
     # ── /schedule view ────────────────────────────────────────────────────────
 
-    @sched.command(name="view", description="View your weekly study schedule (splits across pages if long)")
-    async def schedule_view(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        blocks = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_schedule(interaction.user.id)))
-
-        if not blocks:
-            await interaction.followup.send(
-                "📭 No schedule blocks yet. Add one with `/schedule add`!", ephemeral=True
-            )
-            return
-
+    def _build_schedule_embeds(self, blocks: list[dict]) -> list[discord.Embed]:
         by_day: dict[str, list] = {d: [] for d in ALL_DAYS}
         for b in blocks:
             days_list = [d.strip() for d in (b["days_of_week"] or "").split(",") if d.strip()]
@@ -261,6 +255,7 @@ class Schedule(commands.Cog):
         if batch:
             batches.append(batch)
 
+        embeds: list[discord.Embed] = []
         for bi, bfields in enumerate(batches):
             title = "📅 Your Weekly Schedule"
             if len(batches) > 1:
@@ -270,7 +265,30 @@ class Schedule(commands.Cog):
                 embed.add_field(name=name, value=val, inline=False)
             if bi == len(batches) - 1:
                 embed.set_footer(text=footer)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            embeds.append(embed)
+        return embeds
+
+    @sched.command(name="view", description="View your weekly study schedule (splits across pages if long)")
+    async def schedule_view(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
+        blocks = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_schedule(interaction.user.id)))
+
+        view = ScheduleManageView(self, interaction.user.id, blocks)
+        if not blocks:
+            await interaction.followup.send(
+                "📭 No schedule blocks yet. Add one with `/schedule add`!", view=view, ephemeral=True
+            )
+            return
+
+        embeds = self._build_schedule_embeds(blocks)
+        for bi, embed in enumerate(embeds):
+            is_last = bi == len(embeds) - 1
+            await interaction.followup.send(
+                embed=embed,
+                view=view if is_last else None,
+                ephemeral=True,
+            )
 
     # ── /schedule delete ──────────────────────────────────────────────────────
 
@@ -291,8 +309,11 @@ class Schedule(commands.Cog):
             self.bot.scheduler.remove_job(f"proc_{interaction.user.id}_{block_id}")
         except Exception:
             pass
+        remaining = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_schedule(interaction.user.id)))
         await interaction.response.send_message(
-            f"🗑️ Removed **{block['subject']}** ({fmt_days(block['days_of_week'])}).", ephemeral=True
+            f"🗑️ Removed **{block['subject']}** ({fmt_days(block['days_of_week'])}).",
+            view=ScheduleManageView(self, interaction.user.id, remaining),
+            ephemeral=True,
         )
 
     @schedule_delete.autocomplete("block_id")
@@ -308,6 +329,154 @@ class Schedule(commands.Cog):
             if current.lower() in b["subject"].lower() or current == str(b["id"]) or current == "":
                 choices.append(app_commands.Choice(name=label[:100], value=b["id"]))
         return choices[:25]
+
+
+class _DeleteScheduleBlockSelect(discord.ui.Select):
+    def __init__(self, cog: Schedule, user_id: int, blocks: list[dict]):
+        self.cog = cog
+        self.user_id = user_id
+        options = []
+        for b in blocks[:25]:
+            days_label = fmt_days(b["days_of_week"])
+            options.append(
+                discord.SelectOption(
+                    label=f"#{b['id']} — {b['subject']}"[:100],
+                    value=str(b["id"]),
+                    description=f"{days_label} · {b['hour']:02d}:{b['minute']:02d} ({b['duration_minutes']}min)"[:100],
+                    emoji="🗑️",
+                )
+            )
+        super().__init__(
+            placeholder="🗑️ Remove a study block…",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This schedule belongs to another user.", ephemeral=True)
+            return
+        block_id = int(self.values[0])
+        all_blocks = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_user_schedule(self.user_id))
+        block = next((b for b in all_blocks if b["id"] == block_id), None)
+        if not block:
+            await interaction.response.send_message(f"❌ Block `#{block_id}` not found.", ephemeral=True)
+            return
+        await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.delete_schedule_block(block_id, self.user_id))
+        try:
+            self.cog.bot.scheduler.remove_job(f"proc_{self.user_id}_{block_id}")
+        except Exception:
+            pass
+        remaining = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_user_schedule(self.user_id))
+        new_view = ScheduleManageView(self.cog, self.user_id, remaining)
+        removed_msg = f"🗑️ Removed **{block['subject']}** ({fmt_days(block['days_of_week'])})."
+        if not remaining:
+            await interaction.response.edit_message(
+                content=f"{removed_msg}\n📭 No schedule blocks remaining.",
+                embed=None,
+                view=new_view,
+            )
+            return
+        embeds = self.cog._build_schedule_embeds(remaining)
+        await interaction.response.edit_message(content=removed_msg, embed=embeds[-1], view=new_view)
+
+
+class ScheduleManageView(discord.ui.View):
+    def __init__(self, cog: Schedule, user_id: int, blocks: list[dict]):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        if blocks:
+            self.add_item(_DeleteScheduleBlockSelect(cog, user_id, blocks))
+        self.clear_all_btn.disabled = not bool(blocks)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This schedule belongs to another user.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Add Study Block", emoji="➕", style=discord.ButtonStyle.primary, row=1)
+    async def add_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.open_schedule_form(interaction)
+
+    @discord.ui.button(label="Toggle Reminders", emoji="🔔", style=discord.ButtonStyle.secondary, row=1)
+    async def toggle_dms_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        def _flip():
+            cur = self.cog.bot.db.get_dm_enabled(self.user_id, "schedule_reminders")
+            new_val = not cur
+            self.cog.bot.db.set_setting(self.user_id, "dm_schedule_reminders", "1" if new_val else "0")
+            return new_val, self.cog.bot.db.get_user_schedule(self.user_id)
+
+        new_val, blocks = await self.cog.bot.db_worker.run(_flip)
+        status = "✅ **Enabled**" if new_val else "🔕 **Disabled**"
+        new_view = ScheduleManageView(self.cog, self.user_id, blocks)
+        if not blocks:
+            await interaction.response.edit_message(
+                content=f"🔔 Schedule reminder DMs: {status}",
+                embed=None,
+                view=new_view,
+            )
+            return
+        embeds = self.cog._build_schedule_embeds(blocks)
+        await interaction.response.edit_message(
+            content=f"🔔 Schedule reminder DMs: {status}",
+            embed=embeds[-1],
+            view=new_view,
+        )
+
+    @discord.ui.button(label="Clear All", emoji="🧹", style=discord.ButtonStyle.danger, row=1)
+    async def clear_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        blocks = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_user_schedule(self.user_id))
+        for b in blocks:
+            await self.cog.bot.db_worker.run(
+                lambda bid=b["id"]: self.cog.bot.db.delete_schedule_block(bid, self.user_id)
+            )
+            try:
+                self.cog.bot.scheduler.remove_job(f"proc_{self.user_id}_{b['id']}")
+            except Exception:
+                pass
+        new_view = ScheduleManageView(self.cog, self.user_id, [])
+        await interaction.response.edit_message(
+            content=f"🧹 Cleared **{len(blocks)}** schedule block(s).",
+            embed=None,
+            view=new_view,
+        )
+
+    @discord.ui.button(label="Reminders", emoji="⏰", style=discord.ButtonStyle.secondary, row=1)
+    async def reminders_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rem_cog = getattr(self.cog.bot, "get_cog", lambda _n: None)("Reminders") or getattr(self.cog.bot, "cogs", {}).get("Reminders")
+        if not rem_cog:
+            await interaction.response.send_message("Reminders cog is not loaded.", ephemeral=True)
+            return
+        from cogs.reminders import ReminderListView
+        reminders = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_user_reminders(self.user_id))
+        view = ReminderListView(rem_cog, self.user_id, reminders)
+        if not reminders:
+            await interaction.response.edit_message(
+                content="📭 No upcoming reminders. Set one with `/remind add`!",
+                embed=None,
+                view=view,
+            )
+            return
+        embed = rem_cog._build_reminders_embed(reminders)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        blocks = await self.cog.bot.db_worker.run(lambda: self.cog.bot.get_user_schedule(self.user_id) if hasattr(self.cog.bot, "get_user_schedule") else self.cog.bot.db.get_user_schedule(self.user_id))
+        new_view = ScheduleManageView(self.cog, self.user_id, blocks)
+        if not blocks:
+            await interaction.response.edit_message(
+                content="📭 No schedule blocks yet. Add one with `/schedule add`!",
+                embed=None,
+                view=new_view,
+            )
+            return
+        embeds = self.cog._build_schedule_embeds(blocks)
+        await interaction.response.edit_message(content=None, embed=embeds[-1], view=new_view)
 
 
 async def setup(bot):

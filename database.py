@@ -882,17 +882,17 @@ class Database:
                 (user_id, delta, reason)
             )
 
-    def deduct_points(self, user_id: int, amount: int) -> bool:
+    def deduct_points(self, user_id: int, amount: int, reason: str = "Reward redeemed") -> bool:
         with self._conn() as conn:
             cur = conn.execute(
-                "UPDATE users SET points=points-? WHERE user_id=? AND points>=?",
-                (amount, user_id, amount)
+                "UPDATE users SET points=points-?, total_points_spent=total_points_spent+? WHERE user_id=? AND points>=?",
+                (amount, amount, user_id, amount)
             )
             if cur.rowcount == 0:
                 return False
             conn.execute(
                 "INSERT INTO point_transactions (user_id, delta, reason) VALUES (?,?,?)",
-                (user_id, -amount, "Reward redeemed")
+                (user_id, -amount, reason)
             )
         return True
 
@@ -1509,6 +1509,30 @@ class Database:
             row = conn.execute("SELECT * FROM projects WHERE id=? AND user_id=?", (project_id, user_id)).fetchone()
             return dict(row) if row else None
 
+    def update_project(
+        self,
+        project_id: int,
+        user_id: int,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        due_date: object = ...,
+    ) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id=? AND user_id=?", (project_id, user_id)).fetchone()
+            if not row:
+                return None
+            cur = dict(row)
+            new_name = (name.strip()[:200] if name is not None and name.strip() else cur["name"])
+            new_desc = description if description is not None else (cur.get("description") or "")
+            new_due = cur.get("due_date") if due_date is ... else due_date
+            conn.execute(
+                "UPDATE projects SET name=?, description=?, due_date=? WHERE id=? AND user_id=?",
+                (new_name, new_desc, new_due, project_id, user_id),
+            )
+            updated = conn.execute("SELECT * FROM projects WHERE id=? AND user_id=?", (project_id, user_id)).fetchone()
+            return dict(updated) if updated else None
+
     def complete_project(self, project_id: int, user_id: int) -> bool:
         with self._conn() as conn:
             return conn.execute(
@@ -1567,6 +1591,57 @@ class Database:
                 (user_id, user_task_num),
             ).fetchone()
             return row["id"] if row else None
+
+    def get_task_by_id(self, task_id: int, user_id: int) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute(
+                """SELECT t.*, p.name as project_name
+                   FROM tasks t LEFT JOIN projects p ON t.project_id=p.id
+                   WHERE t.id=? AND t.user_id=?""",
+                (task_id, user_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def update_task(
+        self,
+        task_id: int,
+        user_id: int,
+        *,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        points: Optional[int] = None,
+        priority: Optional[str] = None,
+        due_date: object = ...,
+        project_id: object = ...,
+    ) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id=? AND user_id=? AND completed=0",
+                (task_id, user_id),
+            ).fetchone()
+            if not row:
+                return None
+            cur = dict(row)
+            new_title = (title.strip()[:200] if title is not None and title.strip() else cur["title"])
+            new_desc = description if description is not None else (cur.get("description") or "")
+            new_pts = max(1, min(int(points), 500)) if points is not None else int(cur.get("points") or 10)
+            new_pri = priority if priority in ("high", "medium", "low") else (cur.get("priority") or "medium")
+            new_due = cur.get("due_date") if due_date is ... else due_date
+            new_proj = cur.get("project_id") if project_id is ... else project_id
+            new_next_review = new_due if (cur.get("is_review") and due_date is not ...) else cur.get("next_review_date")
+            conn.execute(
+                """UPDATE tasks
+                   SET title=?, description=?, points=?, priority=?, due_date=?, project_id=?, next_review_date=?
+                   WHERE id=? AND user_id=?""",
+                (new_title, new_desc, new_pts, new_pri, new_due, new_proj, new_next_review, task_id, user_id),
+            )
+            updated = conn.execute(
+                """SELECT t.*, p.name as project_name
+                   FROM tasks t LEFT JOIN projects p ON t.project_id=p.id
+                   WHERE t.id=? AND t.user_id=?""",
+                (task_id, user_id),
+            ).fetchone()
+            return dict(updated) if updated else None
 
     def get_user_tasks(self, user_id: int, include_done: bool = False,
                        project_id: Optional[int] = None) -> list[dict]:
@@ -1874,10 +1949,10 @@ class Database:
             (ended_iso, seg_mins, int(seg["id"])),
         )
 
-    def switch_active_session_segment(self, user_id: int, *, subject: str, tags: str = "") -> bool:
+    def switch_active_session_segment(self, user_id: int, *, subject: str, tags: str = "", expected_session_id: int | None = None) -> bool:
         """Switch the active session to a new subject/tags segment (ends previous segment)."""
         session = self.get_active_session(user_id)
-        if not session:
+        if not session or (expected_session_id is not None and session["id"] != expected_session_id):
             return False
         if session.get("is_paused"):
             return False
@@ -1968,9 +2043,9 @@ class Database:
             conn.execute("UPDATE study_sessions SET notes=? WHERE id=?", (new_notes, session["id"]))
         return True
 
-    def extend_session_target(self, user_id: int, extra_minutes: int) -> Optional[int]:
+    def extend_session_target(self, user_id: int, extra_minutes: int, *, expected_session_id: int | None = None) -> Optional[int]:
         session = self.get_active_session(user_id)
-        if not session:
+        if not session or (expected_session_id is not None and session["id"] != expected_session_id):
             return None
         new_target = (session.get("target_minutes") or 0) + extra_minutes
         with self._conn() as conn:
@@ -2051,10 +2126,39 @@ class Database:
                 (user_id, limit)
             ).fetchall()]
 
+    def get_recent_tags(self, user_id: int, limit: int = 25) -> list[dict]:
+        """Return distinct tags and usage counts for autocomplete."""
+        counts: dict[str, int] = {}
+        with self._conn() as conn:
+            seg_rows = conn.execute(
+                "SELECT tags FROM study_session_segments WHERE user_id=? AND tags IS NOT NULL AND tags!='' ORDER BY id DESC LIMIT 200",
+                (int(user_id),),
+            ).fetchall()
+            sess_rows = conn.execute(
+                "SELECT tags FROM study_sessions WHERE user_id=? AND tags IS NOT NULL AND tags!='' ORDER BY id DESC LIMIT 200",
+                (int(user_id),),
+            ).fetchall()
+        source_rows = seg_rows if seg_rows else sess_rows
+        for r in source_rows:
+            raw = (r["tags"] or "").strip()
+            for tag in [t.strip() for t in raw.split(",") if t.strip()]:
+                counts[tag] = counts.get(tag, 0) + 1
+        sorted_tags = sorted(counts.keys(), key=lambda t: (-counts[t], t))
+        return [{"tag": t, "count": counts[t]} for t in sorted_tags[: max(1, int(limit))]]
+
     def get_all_sessions(self, user_id: int) -> list[dict]:
         with self._conn() as conn:
             return [dict(r) for r in conn.execute(
                 "SELECT * FROM study_sessions WHERE user_id=? AND ended_at IS NOT NULL ORDER BY started_at ASC",
+                (user_id,)
+            ).fetchall()]
+
+    def get_all_session_segments(self, user_id: int) -> list[dict]:
+        with self._conn() as conn:
+            return [dict(r) for r in conn.execute(
+                """SELECT * FROM study_session_segments
+                   WHERE user_id=? AND ended_at IS NOT NULL
+                   ORDER BY started_at ASC, id ASC""",
                 (user_id,)
             ).fetchall()]
 
@@ -2082,8 +2186,8 @@ class Database:
                 pass
         return total
 
-    def get_subject_stats(self, user_id: int, days: int = 30, *, est_calendar_days: bool = False) -> list[dict]:
-        """Subject aggregates for the last `days` sessions (ended).
+    def get_subject_stats(self, user_id: int, days: int | None = 30, *, est_calendar_days: bool = False) -> list[dict]:
+        """Subject aggregates for the last `days` sessions (ended), or all-time if `days` is None.
 
         If ``est_calendar_days`` is True, filter by **EST calendar date** of session start
         (inclusive window ending today), matching ``get_daily_breakdown`` / weekly charts.
@@ -2099,77 +2203,112 @@ class Database:
         except Exception:
             seg_count = 0
 
-        if seg_count and est_calendar_days:
-            est_cutoff = (datetime.now(EST).date() - timedelta(days=max(0, days - 1))).isoformat()
-            # Loose UTC lower bound so we do not scan entire session history.
-            rough_cutoff = (_utcnow_naive() - timedelta(days=int(days) + 2)).isoformat()
+        if seg_count:
+            est_cutoff: str | None = None
+            cutoff: str | None = None
+            if est_calendar_days and days is not None:
+                est_cutoff = (datetime.now(EST).date() - timedelta(days=max(0, int(days) - 1))).isoformat()
+                cutoff = (_utcnow_naive() - timedelta(days=int(days) + 2)).isoformat()
+            elif days is not None:
+                cutoff = (_utcnow_naive() - timedelta(days=int(days))).isoformat()
+
             with self._conn() as conn:
-                rows = conn.execute(
-                    """SELECT COALESCE(subject,'General') AS subject, started_at, duration_minutes
-                       FROM study_session_segments
-                       WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
-                    (int(user_id), rough_cutoff),
-                ).fetchall()
+                if cutoff is not None:
+                    rows = conn.execute(
+                        """SELECT COALESCE(seg.subject,'General') AS subject,
+                                  seg.started_at,
+                                  seg.duration_minutes,
+                                  COALESCE(s.duration_minutes, 0) AS sess_minutes,
+                                  COALESCE(s.xp_earned, 0) AS sess_xp,
+                                  COALESCE(s.points_earned, 0) AS sess_pts,
+                                  s.focus_rating AS focus_rating
+                           FROM study_session_segments seg
+                           LEFT JOIN study_sessions s ON s.id = seg.session_id
+                           WHERE seg.user_id=? AND seg.ended_at IS NOT NULL AND seg.started_at>=?""",
+                        (int(user_id), cutoff),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT COALESCE(seg.subject,'General') AS subject,
+                                  seg.started_at,
+                                  seg.duration_minutes,
+                                  COALESCE(s.duration_minutes, 0) AS sess_minutes,
+                                  COALESCE(s.xp_earned, 0) AS sess_xp,
+                                  COALESCE(s.points_earned, 0) AS sess_pts,
+                                  s.focus_rating AS focus_rating
+                           FROM study_session_segments seg
+                           LEFT JOIN study_sessions s ON s.id = seg.session_id
+                           WHERE seg.user_id=? AND seg.ended_at IS NOT NULL""",
+                        (int(user_id),),
+                    ).fetchall()
             from collections import defaultdict
 
             sums: dict[str, dict] = defaultdict(
-                lambda: {"session_count": 0, "total_minutes": 0}
+                lambda: {"session_count": 0, "total_minutes": 0, "total_xp": 0, "total_points": 0, "ratings": []}
             )
             for r in rows:
-                try:
-                    if _stored_to_est_date(r["started_at"]) < est_cutoff:
+                if est_cutoff is not None:
+                    try:
+                        if _stored_to_est_date(r["started_at"]) < est_cutoff:
+                            continue
+                    except Exception:
                         continue
-                except Exception:
-                    continue
                 subj = r["subject"] or "General"
+                seg_mins = int(r["duration_minutes"] or 0)
+                sess_mins = int(r["sess_minutes"] or 0)
+                sess_xp = int(r["sess_xp"] or 0)
+                sess_pts = int(r["sess_pts"] or 0)
+                if sess_mins > 0:
+                    seg_xp = int(round(sess_xp * (seg_mins / sess_mins)))
+                    seg_pts = int(round(sess_pts * (seg_mins / sess_mins)))
+                else:
+                    seg_xp = self._calc_xp(seg_mins)
+                    seg_pts = seg_mins if seg_mins >= 5 else 0
                 b = sums[subj]
                 b["session_count"] += 1
-                b["total_minutes"] += int(r["duration_minutes"] or 0)
+                b["total_minutes"] += seg_mins
+                b["total_xp"] += seg_xp
+                b["total_points"] += seg_pts
+                if r["focus_rating"] is not None:
+                    b["ratings"].append(float(r["focus_rating"]))
             out: list[dict] = []
             for subj, b in sums.items():
+                ratings = b["ratings"]
                 out.append(
                     {
                         "subject": subj,
                         "session_count": b["session_count"],
                         "total_minutes": b["total_minutes"],
-                        "total_xp": 0,
-                        "avg_rating": 0.0,
+                        "total_xp": b["total_xp"],
+                        "total_points": b["total_points"],
+                        "avg_rating": round(sum(ratings) / len(ratings), 1) if ratings else 0.0,
                     }
                 )
             out.sort(key=lambda x: (-int(x["total_minutes"]), x["subject"]))
             return out
 
-        if seg_count and not est_calendar_days:
-            cutoff = (_utcnow_naive() - timedelta(days=days)).isoformat()
-            with self._conn() as conn:
-                rows = conn.execute(
-                    """SELECT COALESCE(subject,'General') AS subject,
+        with self._conn() as conn:
+            if days is None:
+                return [dict(r) for r in conn.execute(
+                    """SELECT COALESCE(subject,'General') as subject,
                               COUNT(*) as session_count,
-                              COALESCE(SUM(duration_minutes),0) as total_minutes
-                       FROM study_session_segments
-                       WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?
+                              COALESCE(SUM(duration_minutes),0) as total_minutes,
+                              COALESCE(SUM(xp_earned),0) as total_xp,
+                              COALESCE(SUM(points_earned),0) as total_points,
+                              COALESCE(AVG(CASE WHEN focus_rating IS NOT NULL THEN focus_rating END),0) as avg_rating
+                       FROM study_sessions
+                       WHERE user_id=? AND ended_at IS NOT NULL
                        GROUP BY COALESCE(subject,'General')
                        ORDER BY total_minutes DESC""",
-                    (int(user_id), cutoff),
-                ).fetchall()
-            return [
-                {
-                    "subject": r["subject"],
-                    "session_count": int(r["session_count"] or 0),
-                    "total_minutes": int(r["total_minutes"] or 0),
-                    "total_xp": 0,
-                    "avg_rating": 0.0,
-                }
-                for r in rows
-            ]
-
-        cutoff = (_utcnow_naive() - timedelta(days=days)).isoformat()
-        with self._conn() as conn:
+                    (user_id,)
+                ).fetchall()]
+            cutoff = (_utcnow_naive() - timedelta(days=int(days))).isoformat()
             return [dict(r) for r in conn.execute(
                 """SELECT COALESCE(subject,'General') as subject,
                           COUNT(*) as session_count,
                           COALESCE(SUM(duration_minutes),0) as total_minutes,
                           COALESCE(SUM(xp_earned),0) as total_xp,
+                          COALESCE(SUM(points_earned),0) as total_points,
                           COALESCE(AVG(CASE WHEN focus_rating IS NOT NULL THEN focus_rating END),0) as avg_rating
                    FROM study_sessions
                    WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?
@@ -2206,14 +2345,19 @@ class Database:
             if cutoff is None and est_cutoff is None:
                 if seg_count:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, 0 as xp_earned, 0 as points_earned
-                           FROM study_session_segments
-                           WHERE user_id=? AND ended_at IS NOT NULL""",
+                        """SELECT seg.tags, seg.started_at, seg.duration_minutes,
+                                  COALESCE(s.duration_minutes, 0) as sess_minutes,
+                                  COALESCE(s.xp_earned, 0) as xp_earned,
+                                  COALESCE(s.points_earned, 0) as points_earned,
+                                  s.focus_rating
+                           FROM study_session_segments seg
+                           LEFT JOIN study_sessions s ON s.id = seg.session_id
+                           WHERE seg.user_id=? AND seg.ended_at IS NOT NULL""",
                         (int(user_id),),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned
+                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned, focus_rating
                            FROM study_sessions
                            WHERE user_id=? AND ended_at IS NOT NULL""",
                         (user_id,),
@@ -2222,14 +2366,19 @@ class Database:
                 rough_cutoff = (_utcnow_naive() - timedelta(days=int(days) + 2)).isoformat()
                 if seg_count:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, 0 as xp_earned, 0 as points_earned
-                           FROM study_session_segments
-                           WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
+                        """SELECT seg.tags, seg.started_at, seg.duration_minutes,
+                                  COALESCE(s.duration_minutes, 0) as sess_minutes,
+                                  COALESCE(s.xp_earned, 0) as xp_earned,
+                                  COALESCE(s.points_earned, 0) as points_earned,
+                                  s.focus_rating
+                           FROM study_session_segments seg
+                           LEFT JOIN study_sessions s ON s.id = seg.session_id
+                           WHERE seg.user_id=? AND seg.ended_at IS NOT NULL AND seg.started_at>=?""",
                         (int(user_id), rough_cutoff),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned
+                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned, focus_rating
                            FROM study_sessions
                            WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
                         (user_id, rough_cutoff),
@@ -2237,14 +2386,19 @@ class Database:
             else:
                 if seg_count:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, 0 as xp_earned, 0 as points_earned
-                           FROM study_session_segments
-                           WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
+                        """SELECT seg.tags, seg.started_at, seg.duration_minutes,
+                                  COALESCE(s.duration_minutes, 0) as sess_minutes,
+                                  COALESCE(s.xp_earned, 0) as xp_earned,
+                                  COALESCE(s.points_earned, 0) as points_earned,
+                                  s.focus_rating
+                           FROM study_session_segments seg
+                           LEFT JOIN study_sessions s ON s.id = seg.session_id
+                           WHERE seg.user_id=? AND seg.ended_at IS NOT NULL AND seg.started_at>=?""",
                         (int(user_id), cutoff),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned
+                        """SELECT tags, started_at, duration_minutes, xp_earned, points_earned, focus_rating
                            FROM study_sessions
                            WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
                         (user_id, cutoff),
@@ -2264,19 +2418,34 @@ class Database:
             tags = (r["tags"] or "").strip()
             if not tags:
                 continue
-            xp = int(r["xp_earned"] or 0)
-            pts = int(r["points_earned"] or 0)
+            sess_mins = int(r["sess_minutes"] or 0) if "sess_minutes" in r.keys() else 0
+            raw_xp = int(r["xp_earned"] or 0)
+            raw_pts = int(r["points_earned"] or 0)
+            if sess_mins > 0:
+                xp = int(round(raw_xp * (mins / sess_mins)))
+                pts = int(round(raw_pts * (mins / sess_mins)))
+            else:
+                xp = raw_xp
+                pts = raw_pts
+            rating = r["focus_rating"] if "focus_rating" in r.keys() else None
             for tag in [t.strip() for t in tags.split(",") if t.strip()]:
                 b = buckets.get(tag)
                 if not b:
-                    b = {"tag": tag, "session_count": 0, "total_minutes": 0, "total_xp": 0, "total_points": 0}
+                    b = {"tag": tag, "session_count": 0, "total_minutes": 0, "total_xp": 0, "total_points": 0, "_ratings": []}
                     buckets[tag] = b
                 b["session_count"] += 1
                 b["total_minutes"] += mins
                 b["total_xp"] += xp
                 b["total_points"] += pts
+                if rating is not None:
+                    b["_ratings"].append(float(rating))
 
-        return sorted(buckets.values(), key=lambda x: (-int(x["total_minutes"]), x["tag"]))
+        out = []
+        for b in buckets.values():
+            ratings = b.pop("_ratings", [])
+            b["avg_rating"] = round(sum(ratings) / len(ratings), 1) if ratings else 0.0
+            out.append(b)
+        return sorted(out, key=lambda x: (-int(x["total_minutes"]), x["tag"]))
 
     def get_daily_breakdown(self, user_id: int, days: int = 7) -> list[dict]:
         """Bucket minutes by EST calendar date for the last ``days`` days **ending today** (inclusive).
@@ -2300,15 +2469,23 @@ class Database:
                 pass
         return [{"date": d, "minutes": m} for d, m in sorted(buckets.items())]
 
-    def get_hourly_stats(self, user_id: int, days: int = 30) -> list[dict]:
-        cutoff = (_utcnow_naive() - timedelta(days=days)).isoformat()
+    def get_hourly_stats(self, user_id: int, days: int | None = 30) -> list[dict]:
         with self._conn() as conn:
-            rows = conn.execute(
-                """SELECT started_at, duration_minutes, focus_rating
-                   FROM study_sessions
-                   WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
-                (user_id, cutoff)
-            ).fetchall()
+            if days is None:
+                rows = conn.execute(
+                    """SELECT started_at, duration_minutes, focus_rating
+                       FROM study_sessions
+                       WHERE user_id=? AND ended_at IS NOT NULL""",
+                    (user_id,),
+                ).fetchall()
+            else:
+                cutoff = (_utcnow_naive() - timedelta(days=days)).isoformat()
+                rows = conn.execute(
+                    """SELECT started_at, duration_minutes, focus_rating
+                       FROM study_sessions
+                       WHERE user_id=? AND ended_at IS NOT NULL AND started_at>=?""",
+                    (user_id, cutoff)
+                ).fetchall()
 
         from collections import defaultdict
         buckets: dict[int, list] = defaultdict(list)
@@ -2633,6 +2810,30 @@ class Database:
             row = conn.execute("SELECT * FROM rewards WHERE id=? AND user_id=?", (reward_id, user_id)).fetchone()
             return dict(row) if row else None
 
+    def update_reward(
+        self,
+        reward_id: int,
+        user_id: int,
+        *,
+        name: Optional[str] = None,
+        description: Optional[str] = None,
+        cost: Optional[int] = None,
+    ) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM rewards WHERE id=? AND user_id=?", (reward_id, user_id)).fetchone()
+            if not row:
+                return None
+            cur = dict(row)
+            new_name = (name.strip()[:200] if name is not None and name.strip() else cur["name"])
+            new_desc = description if description is not None else (cur.get("description") or "")
+            new_cost = max(1, min(int(cost), 100000)) if cost is not None else int(cur["cost"])
+            conn.execute(
+                "UPDATE rewards SET name=?, description=?, cost=? WHERE id=? AND user_id=?",
+                (new_name, new_desc, new_cost, reward_id, user_id),
+            )
+            updated = conn.execute("SELECT * FROM rewards WHERE id=? AND user_id=?", (reward_id, user_id)).fetchone()
+            return dict(updated) if updated else None
+
     def delete_reward(self, reward_id: int, user_id: int) -> bool:
         with self._conn() as conn:
             return conn.execute("DELETE FROM rewards WHERE id=? AND user_id=?", (reward_id, user_id)).rowcount > 0
@@ -2644,14 +2845,14 @@ class Database:
                 return False
             reward = dict(row)
             cur = conn.execute(
-                "UPDATE users SET points=points-? WHERE user_id=? AND points>=?",
-                (reward["cost"], user_id, reward["cost"])
+                "UPDATE users SET points=points-?, total_points_spent=total_points_spent+? WHERE user_id=? AND points>=?",
+                (reward["cost"], reward["cost"], user_id, reward["cost"])
             )
             if cur.rowcount == 0:
                 return False
             conn.execute(
                 "INSERT INTO point_transactions (user_id, delta, reason) VALUES (?,?,?)",
-                (user_id, -reward["cost"], "Reward redeemed")
+                (user_id, -reward["cost"], f"Reward redeemed: {reward['name']}")
             )
             conn.execute(
                 "INSERT INTO redemptions (user_id,reward_id,reward_name,cost) VALUES (?,?,?,?)",
@@ -2914,6 +3115,14 @@ class Database:
                 (user_id, badge_key)
             ).fetchone()
             return row["current_value"] if row else 0
+
+    def get_all_badge_progress(self, user_id: int) -> dict[str, float]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT badge_key, current_value FROM badge_progress WHERE user_id=?",
+                (user_id,),
+            ).fetchall()
+            return {r["badge_key"]: float(r["current_value"] or 0) for r in rows}
 
     def set_badge_progress(self, user_id: int, badge_key: str, value: float):
         with self._conn() as conn:
@@ -3294,6 +3503,39 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def set_cosmetics(
+        self,
+        user_id: int,
+        *,
+        suffix_title: Optional[str] = None,
+        role_color_hex: Optional[str] = None,
+    ) -> dict:
+        user = self.get_user(user_id)
+        if not user:
+            return {}
+        new_suffix = user.get("suffix_title")
+        if suffix_title is not None:
+            cleaned = suffix_title.strip()[:40]
+            new_suffix = cleaned if cleaned else None
+
+        new_color = user.get("role_color_hex")
+        if role_color_hex is not None:
+            raw = role_color_hex.strip().lstrip("#").upper()
+            if not raw:
+                new_color = None
+            else:
+                if len(raw) != 6 or any(c not in "0123456789ABCDEF" for c in raw):
+                    raise ValueError("Invalid hex color (use 6 hex digits like #5865F2).")
+                new_color = raw
+
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE users SET suffix_title=?, role_color_hex=? WHERE user_id=?",
+                (new_suffix, new_color, user_id),
+            )
+        return self.get_user(user_id) or {}
+
+
     # ── SEASONAL ──────────────────────────────────────────────────────────────
 
     @staticmethod
@@ -3478,6 +3720,9 @@ class Database:
     def get_dm_enabled(self, user_id: int, dm_type: str) -> bool:
         val = self.get_setting(user_id, f"dm_{dm_type}", "1")
         return val == "1"
+
+    def set_dm_enabled(self, user_id: int, dm_type: str, enabled: bool) -> None:
+        self.set_setting(user_id, f"dm_{dm_type}", "1" if enabled else "0")
 
     # ── CHANNEL CONFIG ────────────────────────────────────────────────────────
 

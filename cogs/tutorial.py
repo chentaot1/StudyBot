@@ -164,7 +164,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="All `/study` subcommands",
                 value=(
-                    "`/study start` `[subject]` `[target]` · `/study pause` · `/study resume` · `/study stop` "
+                    "`/study start` `[subject]` `[target]` `[tags]` · `/study switch` · `/study pause` · `/study resume` · `/study stop` "
                     "`[notes]` · `/study note` · `/study extend` · `/study status` · `/study history`\n"
                     "Private cards refresh for 15 minutes; reopen `/study status` anytime. `/study timer` sends a lasting DM card with restart-safe controls."
                 ),
@@ -174,7 +174,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
                 name="Start / stop / pause",
                 value=(
                     "**`start`** — begins active clock + XP bonus countdowns (**25 / 60 / 120** active minutes for "
-                    "flat bonuses on the card). Subject autocomplete reuses your history.\n"
+                    "flat bonuses on the card). Subject and tag autocomplete reuses your history.\n"
                     "**`pause` / `resume`** — only **active** time moves streaks, loot, and raid damage; breaks belong "
                     "here.\n"
                     "**`stop`** — finalizes minutes, completion embed (XP, points, lucky loot summary, raid, goals), "
@@ -185,9 +185,9 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="Live card & buttons",
                 value=(
-                    "Ephemeral embed: elapsed active time, target bar, XP bonus `<t:…:R>` lines, notes preview, "
+                    "Ephemeral embed: elapsed active time, target bar, tags, XP bonus `<t:…:R>` lines, notes preview, "
                     "**bundle** hint if `/bundle` uses study-minutes rule.\n"
-                    "**Buttons** = Pause, Resume, Note, Refresh (same as slash). **`status`** reprints/re-binds the "
+                    "**Buttons** = Pause/Resume, Note, Switch Topic (`🔀`), +Target (`⏱️`), Refresh, Stop. **`status`** reprints/re-binds the "
                     "live message IDs if Discord lost the link."
                 ),
                 inline=False,
@@ -197,7 +197,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
                 value=(
                     "**`note`** — session log + quest hooks where implemented.\n"
                     "**`extend`** — add minutes to **target** without wiping elapsed time.\n"
-                    "**`history`** — recent sessions with XP, points, pause notes, star ratings."
+                    "**`history`** — paginated sessions with subject filter dropdown, tags, XP, points, pause notes, and star ratings."
                 ),
                 inline=False,
             )
@@ -355,7 +355,8 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="`/inventory` · overflow",
                 value=(
-                    "Lists **potions**, overflow buckets, and anything else stored server-side. **Coin cap** pushes "
+                    "Lists **potions**, overflow buckets, and cosmetics stored server-side. Drink potions, convert coins, "
+                    "or click **`🎨 Customize Cosmetics`** to set your custom suffix title / embed hex color. **Coin cap** pushes "
                     "extras into overflow — `/today` also surfaces overflow warnings when relevant."
                 ),
                 inline=False,
@@ -431,7 +432,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="Coin sinks: `/shop` · `/gacha`",
                 value=(
-                    "**`/shop`** — buy potions and other catalog rows for coins (prices on the browse embed).\n"
+                    "**`/shop`** — buy potions and other catalog rows for coins (prices on the browse embed), or pull Gacha right from the shop buttons.\n"
                     "**`/gacha`** — spend coins for variable **point** payouts; history lands in **`/export`** as "
                     "`gacha_*.csv`. See **`/bounty` · `/beacon`** above for social/raid sinks."
                 ),
@@ -440,7 +441,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="Personal rewards: `/reward` …",
                 value=(
-                    "`/reward add` · `/reward list` · `/reward redeem` · `/reward delete` · `/reward history`\n"
+                    "`/reward add` · `/reward edit` · `/reward list` · `/reward redeem` · `/reward delete` · `/reward history`\n"
                     "Build a **private points shop** (movie night, snack, etc.). Costs are **study points only** — "
                     "never boss coins.\n"
                     "**`/reward redeem`** opens a **confirm button** view before points leave your balance; "
@@ -659,8 +660,8 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="`/task` …",
                 value=(
-                    "`create` (guided form) · `add` · `list` · `complete` · `complete_many` · `delete` · `history` · `reviews`\n"
-                    "**`add`** — completion **points** clamp **1–500**, priority high/medium/low, optional due date "
+                    "`create` (guided form) · `add` · `edit` · `list` · `complete` · `complete_many` · `delete` · `history` · `reviews`\n"
+                    "**`add` / `edit`** — completion **points** clamp **1–500**, priority high/medium/low, optional due date "
                     "(**MM/DD/YYYY**, **MM-DD-YYYY**, or **YYYY-MM-DD**), optional **`project_id`**, optional **SRS review** with interval **1–60** "
                     "days.\n"
                     "**`complete_many`** — paste up to **15** task IDs (commas/spaces); rejects junk with explicit "
@@ -672,7 +673,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="`/project` …",
                 value=(
-                    "`add` · `list` · `view` · `done` · `delete`\n"
+                    "`add` · `edit` · `list` · `view` · `done` · `delete`\n"
                     "Projects group mental scope; deleting a project **does not** delete tasks (see warning text)."
                 ),
                 inline=False,
@@ -711,7 +712,7 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
                 value=(
                     "Full **dashboard** embed: XP bar, points/coins, streak tier, weekly vs all-time minutes, session "
                     "counts, best/avg session, tasks/projects counts, rewards shop stats, seasonal rank, goals, raid "
-                    "snapshot. Triggers adaptive goal maintenance when viewed."
+                    "snapshot, plus interactive tabs (`📊 Overview`, `📚 Subjects`, `🏷️ Tags`, `📅 Week`, `🧠 Focus`). Triggers adaptive goal maintenance when viewed."
                 ),
                 inline=False,
             )
@@ -725,8 +726,8 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="`/breakdown` …",
                 value=(
-                    "`subjects` — top subjects over **30** days with bars + session counts + XP + optional focus stars; "
-                    "Discord caps fields so only the **top 24** subjects render (+ “more not shown” line).\n"
+                    "`subjects` / `tags` — top subjects or tags over **7d / 30d / Season / All / Custom** with bars + session counts + XP + optional focus stars; "
+                    "Discord caps fields so only the **top 24** rows render (+ “more not shown” line).\n"
                     "`week` — rolling **7** deployment calendar days with goal markers (**✅/🎯/🛌**) explained in the footer.\n"
                     "`focus` — hourly histogram (**AM/PM** split) + insight block; footer reminds you to **star-rate** "
                     "`/study stop` so the model has signal."
@@ -736,8 +737,8 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
             .add_field(
                 name="`/export`",
                 value=(
-                    "Builds **`studybot_export_YYYYMMDD_HHMM.zip`** (timestamp in **the deployment timezone**) with **seven** CSVs: "
-                    "**sessions**, **tasks**, **point transactions**, **reward redemptions**, **check-ins**, "
+                    "Builds **`studybot_export_MMDDYYYY_HHMM.zip`** (timestamp in **EST**) with **eleven** CSVs: "
+                    "**sessions**, **session segments**, **tasks**, **projects**, **schedule**, **reminders**, **point transactions**, **reward redemptions**, **check-ins**, "
                     "**badges**, **gacha pulls** — counts echo in the embed fields.\n"
                     "Sessions timestamps are normalized to **deployment timezone strings** inside the CSV for spreadsheet friendliness."
                 ),
@@ -762,42 +763,130 @@ def _embed(idx: int, *, is_lite: bool = False) -> discord.Embed:
 
 
 class TutorialTopicSelect(discord.ui.Select):
-    def __init__(self, *, is_lite: bool):
+    def __init__(self, *, is_lite: bool, current_idx: int = 0):
         if is_lite:
             opts = [
-                discord.SelectOption(label="Overview", value="0", description="Core loop & time zones"),
-                discord.SelectOption(label="Study sessions", value="1", description="Every /study subcommand"),
-                discord.SelectOption(label="Pomodoro", value="2", description="/pomodoro & /group_pomo"),
-                discord.SelectOption(label="Temptation bundle", value="3", description="/bundle rules"),
-                discord.SelectOption(label="Tasks & schedule", value="8", description="/task /project /remind /schedule"),
-                discord.SelectOption(label="Stats & export", value="9", description="/stats /today /breakdown /export"),
+                discord.SelectOption(label="Overview", value="0", description="Core loop & time zones", default=(current_idx == 0)),
+                discord.SelectOption(label="Study sessions", value="1", description="Every /study subcommand", default=(current_idx == 1)),
+                discord.SelectOption(label="Pomodoro", value="2", description="/pomodoro & /group_pomo", default=(current_idx == 2)),
+                discord.SelectOption(label="Temptation bundle", value="3", description="/bundle rules", default=(current_idx == 3)),
+                discord.SelectOption(label="Tasks & schedule", value="8", description="/task /project /remind /schedule", default=(current_idx == 8)),
+                discord.SelectOption(label="Stats & export", value="9", description="/stats /today /breakdown /export", default=(current_idx == 9)),
             ]
         else:
             opts = [
-                discord.SelectOption(label="Overview", value="0", description="Core loop & time zones"),
-                discord.SelectOption(label="Study sessions", value="1", description="Every /study subcommand"),
-                discord.SelectOption(label="Pomodoro", value="2", description="/pomodoro & /group_pomo"),
-                discord.SelectOption(label="Temptation bundle", value="3", description="/bundle rules"),
-                discord.SelectOption(label="Economy & rewards", value="4", description="Points, coins, shop, potions"),
-                discord.SelectOption(label="Quests & raids", value="5", description="/quests /quest /raid …"),
-                discord.SelectOption(label="Profile & badges", value="6", description="/profile /settings /badges …"),
-                discord.SelectOption(label="Social & goals", value="7", description="/cheer /who /streak /goals …"),
-                discord.SelectOption(label="Tasks & schedule", value="8", description="/task /project /remind /schedule"),
-                discord.SelectOption(label="Stats & export", value="9", description="/stats /today /breakdown /export"),
+                discord.SelectOption(label="Overview", value="0", description="Core loop & time zones", default=(current_idx == 0)),
+                discord.SelectOption(label="Study sessions", value="1", description="Every /study subcommand", default=(current_idx == 1)),
+                discord.SelectOption(label="Pomodoro", value="2", description="/pomodoro & /group_pomo", default=(current_idx == 2)),
+                discord.SelectOption(label="Temptation bundle", value="3", description="/bundle rules", default=(current_idx == 3)),
+                discord.SelectOption(label="Economy & rewards", value="4", description="Points, coins, shop, potions", default=(current_idx == 4)),
+                discord.SelectOption(label="Quests & raids", value="5", description="/quests /quest /raid …", default=(current_idx == 5)),
+                discord.SelectOption(label="Profile & badges", value="6", description="/profile /settings /badges …", default=(current_idx == 6)),
+                discord.SelectOption(label="Social & goals", value="7", description="/cheer /who /streak /goals …", default=(current_idx == 7)),
+                discord.SelectOption(label="Tasks & schedule", value="8", description="/task /project /remind /schedule", default=(current_idx == 8)),
+                discord.SelectOption(label="Stats & export", value="9", description="/stats /today /breakdown /export", default=(current_idx == 9)),
             ]
         super().__init__(placeholder="Choose a chapter…", min_values=1, max_values=1, options=opts, row=0)
 
     async def callback(self, interaction: discord.Interaction):
         idx = int(self.values[0])
-        embed = _embed(idx, is_lite=getattr(self.view, "is_lite", False))
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        is_lite = getattr(self.view, "is_lite", False)
+        bot_inst = getattr(self.view, "bot", None)
+        embed = _embed(idx, is_lite=is_lite)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=TutorialNavView(is_lite=is_lite, current_idx=idx, bot=bot_inst),
+        )
 
 
 class TutorialNavView(discord.ui.View):
-    def __init__(self, *, is_lite: bool = False):
+    def __init__(self, *, is_lite: bool = False, current_idx: int = 0, bot=None):
         super().__init__(timeout=900)
         self.is_lite = is_lite
-        self.add_item(TutorialTopicSelect(is_lite=is_lite))
+        self.bot = bot
+        self.chapters = [0, 1, 2, 3, 8, 9] if is_lite else [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        self.current_idx = current_idx if current_idx in self.chapters else 0
+        self.add_item(TutorialTopicSelect(is_lite=is_lite, current_idx=self.current_idx))
+        pos = self.chapters.index(self.current_idx)
+        self.overview_btn.disabled = (self.current_idx == 0)
+        self.prev_btn.disabled = (pos <= 0)
+        self.next_btn.disabled = (pos >= len(self.chapters) - 1)
+
+    def _resolve_bot(self, interaction: discord.Interaction):
+        if self.bot is not None:
+            return self.bot
+        client = getattr(interaction, "client", None)
+        if client is not None:
+            return client
+        from bot import bot as default_bot
+        return default_bot
+
+    @discord.ui.button(label="Overview", style=discord.ButtonStyle.secondary, emoji="🏠", row=1)
+    async def overview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = _embed(0, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=TutorialNavView(is_lite=self.is_lite, current_idx=0, bot=self.bot),
+        )
+
+    @discord.ui.button(label="Prev Chapter", style=discord.ButtonStyle.secondary, emoji="◀️", row=1)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        pos = max(0, self.chapters.index(self.current_idx) - 1)
+        target_idx = self.chapters[pos]
+        embed = _embed(target_idx, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=TutorialNavView(is_lite=self.is_lite, current_idx=target_idx, bot=self.bot),
+        )
+
+    @discord.ui.button(label="Next Chapter", style=discord.ButtonStyle.secondary, emoji="▶️", row=1)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        pos = min(len(self.chapters) - 1, self.chapters.index(self.current_idx) + 1)
+        target_idx = self.chapters[pos]
+        embed = _embed(target_idx, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=TutorialNavView(is_lite=self.is_lite, current_idx=target_idx, bot=self.bot),
+        )
+
+    @discord.ui.button(label="Compact /help", style=discord.ButtonStyle.primary, emoji="📚", row=1)
+    async def help_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from bot import HelpNavView, _build_help_embed
+        embed = _build_help_embed(0, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=HelpNavView(is_lite=self.is_lite, topic_index=0, bot=self.bot),
+        )
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.success, emoji="▶️", row=2)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        bot_inst = self._resolve_bot(interaction)
+        await interaction.response.send_modal(StartStudyModal(bot_inst, interaction.user.id))
+
+    @discord.ui.button(label="Stats Dashboard", style=discord.ButtonStyle.secondary, emoji="📊", row=2)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        bot_inst = self._resolve_bot(interaction)
+        stats_cog = getattr(bot_inst, "cogs", {}).get("Stats")
+        if not stats_cog or not hasattr(stats_cog, "_build_stats_embed"):
+            await interaction.response.send_message("Stats cog unavailable.", ephemeral=True)
+            return
+        from cogs.stats import StatsDashboardView
+        embed = await stats_cog._build_stats_embed(interaction, interaction.user.id)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=StatsDashboardView(stats_cog, interaction.user.id, active_tab="overview"),
+        )
+
+    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji="⚙️", row=2)
+    async def settings_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import PreferencesView, build_settings_embed
+        bot_inst = self._resolve_bot(interaction)
+        embed = await build_settings_embed(bot_inst, interaction.user.id, interaction.user.display_name)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=PreferencesView(bot_inst, interaction.user.id),
+        )
 
 
 class Tutorial(commands.Cog):
@@ -810,7 +899,11 @@ class Tutorial(commands.Cog):
     async def tutorial(self, interaction: discord.Interaction):
         is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id)
         embed = _embed(0, is_lite=is_lite)
-        await interaction.response.send_message(embed=embed, view=TutorialNavView(is_lite=is_lite), ephemeral=True)
+        await interaction.response.send_message(
+            embed=embed,
+            view=TutorialNavView(is_lite=is_lite, current_idx=0, bot=self.bot),
+            ephemeral=True,
+        )
 
 
 async def setup(bot):

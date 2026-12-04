@@ -765,7 +765,7 @@ class StudyBot(commands.Bot):
 
     @staticmethod
     def _est_calendar_date_iso(*, at: datetime | None = None) -> str:
-        """US Eastern calendar date (YYYY-MM-DD) for enqueue-time dedupe buckets."""
+        """the deployment timezone calendar date (YYYY-MM-DD) for enqueue-time dedupe buckets."""
         if at is None:
             at = datetime.now(EST)
         elif at.tzinfo is None:
@@ -1698,6 +1698,12 @@ class CheckinView(discord.ui.View):
         self.date = date
         self.message: discord.Message | None = None
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This check-in belongs to another user.", ephemeral=True)
+            return False
+        return True
+
     async def on_timeout(self):
         if self.message:
             try:
@@ -1711,13 +1717,20 @@ class CheckinView(discord.ui.View):
             except Exception:
                 pass
 
+    async def _next_view(self):
+        checkin_cog = getattr(self.bot, "get_cog", lambda _n: None)("Checkin") or getattr(self.bot, "cogs", {}).get("Checkin")
+        if not checkin_cog:
+            return None
+        from cogs.checkin import CheckinHistoryView
+        return CheckinHistoryView(checkin_cog, self.user_id, active_days=14)
+
     @discord.ui.button(label="Yes, I studied!", style=discord.ButtonStyle.success, emoji="✅")
     async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
         (await self.bot.db_worker.run(lambda: self.bot.db.record_checkin(self.user_id, self.date, studied=True, restore_streak=True)))
         user_data = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(self.user_id)))
         embed = discord.Embed(title="✅ Logged!", description="Nice work — keep that streak alive! 🔥", color=0x57F287)
         embed.add_field(name="Current Streak", value=f"{user_data['streak']} days")
-        await interaction.response.edit_message(embed=embed, view=None)
+        await interaction.response.edit_message(embed=embed, view=await self._next_view())
         self.stop()
 
     @discord.ui.button(label="No, I didn't", style=discord.ButtonStyle.danger, emoji="❌")
@@ -1730,8 +1743,17 @@ class CheckinView(discord.ui.View):
             color=0xFEE75C
         )
         embed.set_footer(text="Streak resets at midnight in the deployment timezone if no session is recorded")
-        await interaction.response.edit_message(embed=embed, view=None)
+        await interaction.response.edit_message(embed=embed, view=await self._next_view())
         self.stop()
+
+    @discord.ui.button(label="Add Note", style=discord.ButtonStyle.secondary, emoji="📝")
+    async def note_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        checkin_cog = getattr(self.bot, "get_cog", lambda _n: None)("Checkin") or getattr(self.bot, "cogs", {}).get("Checkin")
+        if not checkin_cog:
+            await interaction.response.send_message("Checkin cog is not loaded.", ephemeral=True)
+            return
+        from cogs.checkin import CheckinNoteModal
+        await interaction.response.send_modal(CheckinNoteModal(checkin_cog, self.user_id, active_days=14))
 
 
 def _help_preamble_fields(*, is_lite: bool) -> list[tuple[str, str]]:
@@ -1779,24 +1801,24 @@ def _help_command_sections(*, is_lite: bool) -> dict[str, str]:
     if is_lite:
         return {
             "📚 Study": (
-                "`/study start` `[subject]` `[target]` · `/pause` · `/resume` · `/stop` `[notes]`\n"
+                "`/study start` `[subject]` `[target]` `[tags]` · `/study switch` · `/pause` · `/resume` · `/stop` `[notes]`\n"
                 "`/note` · `/extend` · `/status` · `/history` · `/study timer` (lasting DM card)"
             ),
             "🍅 Pomodoro": (
                 "`/pomodoro start` · `/pomodoro status` · `/pomodoro skip` · `/pomodoro stop`\n"
                 "`/group_pomo start` · `/group_pomo join` · `/group_pomo begin` · `/group_pomo leave` · `/group_pomo status`"
             ),
-            "📁 Projects": "`/project add` · `list` · `view` · `done` · `delete`",
+            "📁 Projects": "`/project add` · `list` · `view` · `edit` · `done` · `delete`",
             "✅ Tasks": (
-                "`/task create` (form) · `/task add` · `list` · `complete` · `complete_many` · `delete` · `history` · `reviews`"
+                "`/task create` (form) · `/task add` · `list` · `edit` · `complete` · `complete_many` · `delete` · `history` · `reviews`"
             ),
-            "⏰ Reminders": "`/remind at` (date/time picker) · `/remind add <when> <message>` — e.g. `30m`, `tomorrow 9am` (your saved timezone)",
+            "⏰ Reminders": "`/remind at` (date/time picker) · `/remind add <when> <message>` · `/remind list` — e.g. `30m`, `tomorrow 9am` (your saved timezone)",
             "📅 Schedule": (
                 "`/schedule create` (form) · `/schedule add` (saved timezone) · `/schedule view` · `/schedule delete`"
             ),
             "🔥 Streaks & goals": (
                 "`/streak` · `/goals set` · `set-day` · `view` · `progress`\n"
-                "`/checkin` · `/adaptive`"
+                "`/checkin` · `/checkin history` · `/adaptive`"
             ),
             "⚙️ Settings": "`/settings` — save Ghost Mode, DM choices, and timezone together",
             "📆 Group planning & message actions": "`/study_plan event` · `/study_plan poll` (server only). Right-click a message → Apps → Create task or Remind me about this.",
@@ -1805,7 +1827,7 @@ def _help_command_sections(*, is_lite: bool) -> dict[str, str]:
         }
     return {
         "📚 Study": (
-            "`/study start` `[subject]` `[target]` · `/pause` · `/resume` · `/stop` `[notes]`\n"
+            "`/study start` `[subject]` `[target]` `[tags]` · `/study switch` · `/pause` · `/resume` · `/stop` `[notes]`\n"
             "`/note` · `/extend` · `/status` · `/history` · `/study timer` (lasting DM card)"
         ),
         "🍅 Pomodoro": (
@@ -1813,22 +1835,23 @@ def _help_command_sections(*, is_lite: bool) -> dict[str, str]:
             "`/group_pomo start` · `/group_pomo join` · `/group_pomo begin` · `/group_pomo leave` · `/group_pomo status`"
         ),
         "⚔️ RPG & economy": (
-            "`/profile` · `/convert` · `/prestige` · `/shop` · `/gacha`\n"
+            "`/profile` · `/points` · `/convert` · `/prestige` · `/shop` · `/gacha`\n"
             "`/bounty` · `/beacon` · `/inventory` · `/use_potion`"
         ),
+        "🎁 Personal rewards": "`/reward add` · `list` · `edit` · `redeem` · `delete` · `history`",
         "📜 Quests & raids": "`/quests` · `/quest reroll` · `/raid` · `/raid_leaderboard`",
         "🏆 Social & rankings": "`/cheer` · `/who` · `/leaderboard` · `/badges`",
-        "📁 Projects": "`/project add` · `list` · `view` · `done` · `delete`",
+        "📁 Projects": "`/project add` · `list` · `view` · `edit` · `done` · `delete`",
         "✅ Tasks": (
-            "`/task create` (form) · `/task add` · `list` · `complete` · `complete_many` · `delete` · `history` · `reviews`"
+            "`/task create` (form) · `/task add` · `list` · `edit` · `complete` · `complete_many` · `delete` · `history` · `reviews`"
         ),
-        "⏰ Reminders": "`/remind at` (date/time picker) · `/remind add <when> <message>` — e.g. `30m`, `tomorrow 9am` (your saved timezone)",
+        "⏰ Reminders": "`/remind at` (date/time picker) · `/remind add <when> <message>` · `/remind list` — e.g. `30m`, `tomorrow 9am` (your saved timezone)",
         "📅 Schedule": (
             "`/schedule create` (form) · `/schedule add` (saved timezone) · `/schedule view` · `/schedule delete`"
         ),
         "🔥 Streaks & goals": (
             "`/streak` · `/goals set` · `set-day` · `view` · `progress`\n"
-            "`/checkin` · `/adaptive`"
+            "`/checkin` · `/checkin history` · `/adaptive`"
         ),
         "⚙️ Settings": "`/settings` — save Ghost Mode, DM choices, and timezone together",
         "📆 Group planning & message actions": "`/study_plan event` · `/study_plan poll` (server only). Right-click a message → Apps → Create task or Remind me about this.",
@@ -1842,7 +1865,7 @@ def _build_help_embed(topic_index: int, *, is_lite: bool) -> discord.Embed:
     preamble = _help_preamble_fields(is_lite=is_lite)
     sections = _help_command_sections(is_lite=is_lite)
     footer = (
-        f"Weekly report: opt in via /settings (Sun 6pm, deployment timezone) • Morning briefing midnight, deployment timezone • "
+        f"Weekly report: opt in via /settings (Sun 6pm in the deployment timezone) • Morning briefing midnight in the deployment timezone • "
         f"Raids ~2 weeks • {USER_NAV_FOOTER}"
     )
     embed = discord.Embed(
@@ -1872,7 +1895,7 @@ def _build_help_embed(topic_index: int, *, is_lite: bool) -> discord.Embed:
 
 
 class HelpTopicSelect(discord.ui.Select):
-    def __init__(self, *, is_lite: bool):
+    def __init__(self, *, is_lite: bool, topic_index: int = 0):
         sections = _help_command_sections(is_lite=is_lite)
         opts = [
             discord.SelectOption(
@@ -1882,25 +1905,110 @@ class HelpTopicSelect(discord.ui.Select):
             )
         ]
         for i, label in enumerate(sections.keys(), start=1):
-            opts.append(discord.SelectOption(label=label[:100], value=str(i)))
+            opts.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    value=str(i),
+                    default=(i == topic_index),
+                )
+            )
         super().__init__(placeholder="Jump to a topic…", min_values=1, max_values=1, options=opts[:25], row=0)
 
     async def callback(self, interaction: discord.Interaction):
         is_lite = getattr(self.view, "is_lite", False)
+        bot_inst = getattr(self.view, "bot", None)
         idx = int(self.values[0])
         if idx == 0:
             embed = tutorial_chapter_embed(0, is_lite=is_lite)
-            await interaction.response.edit_message(embed=embed, view=TutorialNavView(is_lite=is_lite))
+            await interaction.response.edit_message(
+                embed=embed, view=TutorialNavView(is_lite=is_lite, current_idx=0, bot=bot_inst)
+            )
             return
         embed = _build_help_embed(idx, is_lite=is_lite)
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        await interaction.response.edit_message(
+            embed=embed, view=HelpNavView(is_lite=is_lite, topic_index=idx, bot=bot_inst)
+        )
 
 
 class HelpNavView(discord.ui.View):
-    def __init__(self, *, is_lite: bool):
+    def __init__(self, *, is_lite: bool, topic_index: int = 0, bot=None):
         super().__init__(timeout=600)
         self.is_lite = is_lite
-        self.add_item(HelpTopicSelect(is_lite=is_lite))
+        self.bot = bot
+        self.max_topic = len(_help_command_sections(is_lite=is_lite))
+        self.topic_index = max(0, min(topic_index, self.max_topic))
+        self.add_item(HelpTopicSelect(is_lite=is_lite, topic_index=self.topic_index))
+        self.overview_btn.disabled = self.topic_index == 0
+        self.prev_btn.disabled = self.topic_index <= 0
+        self.next_btn.disabled = self.topic_index >= self.max_topic
+
+    def _resolve_bot(self, interaction: discord.Interaction):
+        if self.bot is not None:
+            return self.bot
+        client = getattr(interaction, "client", None)
+        if client is not None:
+            return client
+        return bot
+
+    @discord.ui.button(label="All Topics", style=discord.ButtonStyle.secondary, emoji="🏠", row=1)
+    async def overview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = _build_help_embed(0, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed, view=HelpNavView(is_lite=self.is_lite, topic_index=0, bot=self.bot)
+        )
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary, emoji="◀️", row=1)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        target = max(0, self.topic_index - 1)
+        embed = _build_help_embed(target, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed, view=HelpNavView(is_lite=self.is_lite, topic_index=target, bot=self.bot)
+        )
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, emoji="▶️", row=1)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        target = min(self.max_topic, self.topic_index + 1)
+        embed = _build_help_embed(target, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed, view=HelpNavView(is_lite=self.is_lite, topic_index=target, bot=self.bot)
+        )
+
+    @discord.ui.button(label="Open Tutorial", style=discord.ButtonStyle.primary, emoji="📖", row=1)
+    async def tutorial_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = tutorial_chapter_embed(0, is_lite=self.is_lite)
+        await interaction.response.edit_message(
+            embed=embed, view=TutorialNavView(is_lite=self.is_lite, current_idx=0, bot=self.bot)
+        )
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.success, emoji="▶️", row=2)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        bot_inst = self._resolve_bot(interaction)
+        await interaction.response.send_modal(StartStudyModal(bot_inst, interaction.user.id))
+
+    @discord.ui.button(label="Stats Dashboard", style=discord.ButtonStyle.secondary, emoji="📊", row=2)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        bot_inst = self._resolve_bot(interaction)
+        stats_cog = getattr(bot_inst, "cogs", {}).get("Stats")
+        if not stats_cog or not hasattr(stats_cog, "_build_stats_embed"):
+            await interaction.response.send_message("Stats cog unavailable.", ephemeral=True)
+            return
+        from cogs.stats import StatsDashboardView
+        embed = await stats_cog._build_stats_embed(interaction, interaction.user.id)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=StatsDashboardView(stats_cog, interaction.user.id, active_tab="overview"),
+        )
+
+    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji="⚙️", row=2)
+    async def settings_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import PreferencesView, build_settings_embed
+        bot_inst = self._resolve_bot(interaction)
+        embed = await build_settings_embed(bot_inst, interaction.user.id, interaction.user.display_name)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=PreferencesView(bot_inst, interaction.user.id),
+        )
 
 
 bot = StudyBot()

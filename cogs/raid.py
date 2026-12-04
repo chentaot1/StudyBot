@@ -88,7 +88,7 @@ class Raid(commands.Cog):
                 try:
                     from constants import SB_PING_ROLE_ID
                     await channel.send(
-                        content=(f"<@&{SB_PING_ROLE_ID}>" if SB_PING_ROLE_ID else None),
+                        content=f"<@&{SB_PING_ROLE_ID}>",
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(roles=True),
                     )
@@ -116,7 +116,7 @@ class Raid(commands.Cog):
             try:
                 from constants import SB_PING_ROLE_ID
                 await channel.send(
-                    content=(f"<@&{SB_PING_ROLE_ID}>" if SB_PING_ROLE_ID else None),
+                    content=f"<@&{SB_PING_ROLE_ID}>",
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions(roles=True),
                 )
@@ -231,12 +231,50 @@ class Raid(commands.Cog):
                 try:
                     from constants import SB_PING_ROLE_ID
                     await channel.send(
-                        content=(f"<@&{SB_PING_ROLE_ID}>" if SB_PING_ROLE_ID else None),
+                        content=f"<@&{SB_PING_ROLE_ID}>",
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions(roles=True),
                     )
                 except Exception as e:
                     log.debug("Raid resolution send failed (guild=%s, channel=%s): %s", guild.id, channel_id, e)
+
+    async def _build_raid_status_embed(self, uid: int, boss: dict) -> discord.Embed:
+        ends = parse_stored(boss["ends_at"])
+        now = utcnow_naive()
+        remaining = ends - now
+        days_left = max(remaining.days, 0)
+        hours_left = max(remaining.seconds // 3600, 0)
+
+        user_dmg = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_raid_damage(uid, boss["id"])))
+        lb = (await self.bot.db_worker.run(lambda: self.bot.db.get_raid_leaderboard(boss["id"], limit=100)))
+        user_rank = next((idx + 1 for idx, row in enumerate(lb) if row["user_id"] == uid), None)
+        rank_label = f"#{user_rank} of {len(lb)}" if user_rank else ("Unranked" if lb else "No raiders yet")
+        loot_label = "✅ Qualified (60+ dmg)" if user_dmg >= 60 else f"⏳ {60 - user_dmg} more dmg needed"
+
+        embed = discord.Embed(title="⚔️ Raid Boss", color=COLOR_RAID)
+        embed.add_field(name="HP", value=fmt_hp(boss["hp_remaining"], boss["hp"]), inline=False)
+        embed.add_field(name="⏳ Time Left", value=f"{days_left}d {hours_left}h", inline=True)
+        embed.add_field(name="⚔️ Your Damage", value=f"{user_dmg:,}", inline=True)
+        embed.add_field(name="📊 Your Rank", value=rank_label, inline=True)
+        embed.add_field(name="🎁 Participation Loot", value=loot_label, inline=False)
+        embed.set_footer(text="Study to deal damage! 1 min = 1 dmg • 60+ dmg qualifies for end-of-cycle loot")
+        return embed
+
+    async def _build_raid_lb_embed(self, boss: dict, lb: list[dict]) -> discord.Embed:
+        lines = []
+        for i, entry in enumerate(lb):
+            medal = ["🥇", "🥈", "🥉"][i] if i < 3 else f"`#{i+1}`"
+            name = entry.get("username") or f"User {entry['user_id']}"
+            lines.append(f"{medal} **{name}** — {entry['raw_damage']:,} dmg")
+
+        embed = discord.Embed(title="⚔️ Raid Leaderboard", color=COLOR_RAID)
+        embed.description = "\n".join(lines) if lines else "_No damage dealt yet!_"
+        embed.add_field(
+            name="Boss HP",
+            value=fmt_hp(boss["hp_remaining"], boss["hp"]),
+            inline=False,
+        )
+        return embed
 
     @app_commands.command(
         name="raid",
@@ -255,21 +293,9 @@ class Raid(commands.Cog):
             await interaction.followup.send("No active raid boss right now. Check back Monday!", ephemeral=True)
             return
 
-        ends = parse_stored(boss["ends_at"])
-        now = utcnow_naive()
-        remaining = ends - now
-        days_left = max(remaining.days, 0)
-        hours_left = max(remaining.seconds // 3600, 0)
-
-        user_dmg = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_raid_damage(uid, boss["id"])))
-
-        embed = discord.Embed(title="⚔️ Raid Boss", color=COLOR_RAID)
-        embed.add_field(name="HP", value=fmt_hp(boss["hp_remaining"], boss["hp"]), inline=False)
-        embed.add_field(name="⏳ Time Left", value=f"{days_left}d {hours_left}h", inline=True)
-        embed.add_field(name="⚔️ Your Damage", value=f"{user_dmg:,}", inline=True)
-        embed.set_footer(text="Study to deal damage! 1 min = 1 dmg")
-
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        embed = await self._build_raid_status_embed(uid, boss)
+        view = RaidView(self, uid, mode="status")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(
         name="raid_leaderboard",
@@ -286,24 +312,86 @@ class Raid(commands.Cog):
             return
 
         lb = (await self.bot.db_worker.run(lambda: self.bot.db.get_raid_leaderboard(boss["id"], limit=15)))
-        if not lb:
-            await interaction.followup.send("No damage dealt yet!", ephemeral=True)
+        embed = await self._build_raid_lb_embed(boss, lb)
+        view = RaidView(self, interaction.user.id, mode="leaderboard")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+
+class RaidView(discord.ui.View):
+    def __init__(self, cog: Raid, user_id: int, mode: str = "status"):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.mode = mode
+        self._sync_styles()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("This isn't available in Lite Mode.", ephemeral=True)
+            return False
+        return True
+
+    def _sync_styles(self):
+        self.status_btn.style = discord.ButtonStyle.success if self.mode == "status" else discord.ButtonStyle.secondary
+        self.lb_btn.style = discord.ButtonStyle.success if self.mode == "leaderboard" else discord.ButtonStyle.secondary
+
+    async def _render(self, interaction: discord.Interaction):
+        boss = (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_active_boss()))
+        if not boss:
+            await interaction.response.edit_message(content="No active raid boss right now.", embed=None, view=None)
             return
+        self._sync_styles()
+        if self.mode == "leaderboard":
+            lb = (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_raid_leaderboard(boss["id"], limit=15)))
+            embed = await self.cog._build_raid_lb_embed(boss, lb)
+        else:
+            embed = await self.cog._build_raid_status_embed(self.user_id, boss)
+        await interaction.response.edit_message(embed=embed, view=self)
 
-        lines = []
-        for i, entry in enumerate(lb):
-            medal = ["🥇", "🥈", "🥉"][i] if i < 3 else f"`#{i+1}`"
-            name = entry.get("username") or f"User {entry['user_id']}"
-            lines.append(f"{medal} **{name}** — {entry['raw_damage']:,} dmg")
+    @discord.ui.button(label="Boss Status", style=discord.ButtonStyle.secondary, emoji="⚔️", row=0)
+    async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.mode = "status"
+        await self._render(interaction)
 
-        embed = discord.Embed(title="⚔️ Raid Leaderboard", color=COLOR_RAID)
-        embed.description = "\n".join(lines)
-        embed.add_field(
-            name="Boss HP",
-            value=fmt_hp(boss["hp_remaining"], boss["hp"]),
-            inline=False
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+    @discord.ui.button(label="Leaderboard", style=discord.ButtonStyle.secondary, emoji="🏆", row=0)
+    async def lb_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.mode = "leaderboard"
+        await self._render(interaction)
+
+    @discord.ui.button(label="Quests", style=discord.ButtonStyle.secondary, emoji="📜", row=0)
+    async def quests_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        quests_cog = self.cog.bot.cogs.get("Quests")
+        if not quests_cog or not hasattr(quests_cog, "_build_quests_embed"):
+            await interaction.response.send_message("Quests module is unavailable.", ephemeral=True)
+            return
+        from cogs.quests import QuestsView
+        uid = self.user_id
+        quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(uid))
+        if not quests:
+            await quests_cog.assign_quests_for_user(uid)
+            quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(uid))
+        can_reroll = await quests_cog._can_reroll_today(uid)
+        embed = quests_cog._build_quests_embed(quests)
+        view = QuestsView(quests_cog, uid, quests, can_reroll=can_reroll)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Shop", style=discord.ButtonStyle.secondary, emoji="🛒", row=0)
+    async def shop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        shop_cog = self.cog.bot.cogs.get("Shop")
+        if not shop_cog or not hasattr(shop_cog, "_build_shop_embed"):
+            await interaction.response.send_message("Shop module is unavailable.", ephemeral=True)
+            return
+        from cogs.shop import ShopView
+        embed, perks = await shop_cog._build_shop_embed(self.user_id)
+        view = ShopView(shop_cog, self.user_id, perks=perks)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.primary, emoji="🔄", row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._render(interaction)
 
 
 async def setup(bot):

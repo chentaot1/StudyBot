@@ -14,7 +14,7 @@ import logging
 
 from constants import (
     EST, MOTIVATIONAL_QUOTES, STAR_LABELS, LUCKY_LOOT_TABLE,
-    LUCKY_LOOT_MIN_MINUTES,
+    LUCKY_LOOT_MIN_MINUTES, LITE_USER_IDS,
     COLOR_PRIMARY, COLOR_SUCCESS, COLOR_WARNING, COLOR_ERROR, COLOR_GOLD,
     USER_NAV_FOOTER,
 )
@@ -88,15 +88,122 @@ class StopSessionModal(discord.ui.Modal, title="Stop session (optional note)"):
         await self.cog._stop_session(interaction, notes=self.text.value or "", expected_session_id=self.session_id)
 
 
-class StudySessionControlsView(discord.ui.View):
-    """On the live session card: pause / resume / note / refresh (slash still works)."""
+class SessionSwitchModal(discord.ui.Modal, title="Switch Subject / Topic"):
+    subject = discord.ui.TextInput(
+        label="New Subject",
+        placeholder="e.g. Organic Chemistry, LeetCode, Anki",
+        max_length=200,
+        required=True,
+    )
+    tags = discord.ui.TextInput(
+        label="Tags (optional, comma-separated)",
+        placeholder="e.g. exam-prep, flashcards",
+        max_length=200,
+        required=False,
+    )
 
     def __init__(self, cog: "Study", user_id: int, session_id: int):
+        super().__init__()
+        self.cog = cog
+        self.user_id = user_id
+        self.session_id = session_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This action is for the session owner only.", ephemeral=True)
+            return
+        if not await self.cog.bot.tree.interaction_check(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        new_subj = (self.subject.value or "").strip()[:200] or "General"
+        new_tags = (self.tags.value or "").strip()
+        async with self.cog.bot.user_locks[self.user_id]:
+            session = await self.cog.bot.db_worker.run(self.cog.bot.db.get_active_session, self.user_id)
+            if not session or session["id"] != self.session_id:
+                await interaction.followup.send("This session has ended. Open /study status.", ephemeral=True)
+                return
+            if session.get("is_paused"):
+                await interaction.followup.send("⏸️ You’re paused. Resume first, then switch subjects.", ephemeral=True)
+                return
+            ok = await self.cog.bot.db_worker.run(
+                lambda: self.cog.bot.db.switch_active_session_segment(
+                    self.user_id, subject=new_subj, tags=new_tags, expected_session_id=self.session_id
+                )
+            )
+            if not ok:
+                await interaction.followup.send("❌ Couldn’t switch subjects. Try again.", ephemeral=True)
+                return
+            session = await self.cog.bot.db_worker.run(self.cog.bot.db.get_active_session, self.user_id)
+            if session:
+                await self.cog._edit_live_session_message(self.user_id, session=session)
+        await interaction.followup.send(f"🔀 Switched to **{new_subj}**.", ephemeral=True)
+
+
+class SessionExtendModal(discord.ui.Modal, title="Extend Session Target"):
+    minutes = discord.ui.TextInput(
+        label="Extra Minutes (5–480)",
+        placeholder="e.g. 30",
+        max_length=4,
+        required=True,
+    )
+
+    def __init__(self, cog: "Study", user_id: int, session_id: int):
+        super().__init__()
+        self.cog = cog
+        self.user_id = user_id
+        self.session_id = session_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This action is for the session owner only.", ephemeral=True)
+            return
+        if not await self.cog.bot.tree.interaction_check(interaction):
+            return
+        raw = (self.minutes.value or "").strip()
+        try:
+            extra = int(raw)
+        except ValueError:
+            await interaction.response.send_message("❌ Please enter a whole number between 5 and 480.", ephemeral=True)
+            return
+        if extra < 5 or extra > 480:
+            await interaction.response.send_message("❌ Extra minutes must be between 5 and 480.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        async with self.cog.bot.user_locks[self.user_id]:
+            new_target = await self.cog.bot.db_worker.run(
+                lambda: self.cog.bot.db.extend_session_target(
+                    self.user_id, extra, expected_session_id=self.session_id
+                )
+            )
+            if new_target is None:
+                await interaction.followup.send("This session has ended. Open /study status.", ephemeral=True)
+                return
+            if new_target >= 10:
+                self.cog._ensure_motivation_task(self.user_id)
+            session = await self.cog.bot.db_worker.run(self.cog.bot.db.get_active_session, self.user_id)
+            if session:
+                await self.cog._edit_live_session_message(self.user_id, session=session)
+        await interaction.followup.send(f"⏱️ Target extended! New target: **{fmt_mins(new_target)}**", ephemeral=True)
+
+
+class StudySessionControlsView(discord.ui.View):
+    """On the live session card: pause / resume / note / refresh / switch / extend / stop (slash still works)."""
+
+    def __init__(self, cog: "Study", user_id: int, session_id: int, *, is_paused: bool | None = None):
         super().__init__(timeout=None)
         self.cog = cog
         self.user_id = user_id
         self.session_id = session_id
+        self.sync_state(is_paused)
         bind_buttons(self, f"sb:study:{user_id}:{session_id}")
+
+    def sync_state(self, is_paused: bool | None) -> None:
+        if is_paused is None:
+            return
+        paused = bool(is_paused)
+        self.pause_btn.disabled = paused
+        self.resume_btn.disabled = not paused
+        self.switch_btn.disabled = paused
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -130,10 +237,18 @@ class StudySessionControlsView(discord.ui.View):
         if not session:
             await interaction.response.send_message("❌ No active session.", ephemeral=True)
             return
-        view = StudySessionControlsView(self.cog, self.user_id, self.session_id)
+        view = StudySessionControlsView(self.cog, self.user_id, self.session_id, is_paused=bool(session.get("is_paused")))
         if interaction.message.flags.ephemeral:
             view.timeout = 900
         await interaction.response.edit_message(embed=await self.cog.bot.db_worker.run(self.cog._build_live_embed, session), view=view)
+
+    @discord.ui.button(label="Switch Topic", style=discord.ButtonStyle.secondary, emoji="🔀", row=1)
+    async def switch_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(SessionSwitchModal(self.cog, self.user_id, self.session_id))
+
+    @discord.ui.button(label="+Target", style=discord.ButtonStyle.secondary, emoji="⏱️", row=1)
+    async def extend_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(SessionExtendModal(self.cog, self.user_id, self.session_id))
 
     @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, emoji="⏹️", row=1)
     async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -171,6 +286,11 @@ def build_session_embed(
     status_icon = "⏸️" if is_paused else "🟢"
     embed = discord.Embed(title=f"{status_icon} {'Paused' if is_paused else 'Studying'} — {subject}", color=color)
     embed.add_field(name="⏱️ Active Time", value=fmt_mins(elapsed_mins), inline=True)
+    raw_tags = (session.get("tags") or "").strip()
+    if raw_tags:
+        tag_pills = " ".join(f"`#{t.strip()}`" for t in raw_tags.split(",") if t.strip())
+        if tag_pills:
+            embed.add_field(name="🏷️ Tags", value=tag_pills[:1024], inline=True)
 
     target = session.get("target_minutes")
     if target:
@@ -215,7 +335,7 @@ def build_session_embed(
     if buff_line:
         embed.add_field(name="🧪 XP Buffs (now)", value=buff_line[:1024], inline=False)
 
-    embed.set_footer(text=f"StudyBot • /study pause · /study stop · /study note • {USER_NAV_FOOTER}")
+    embed.set_footer(text=f"StudyBot • /study pause · /study switch · /study stop • {USER_NAV_FOOTER}")
     return embed
 
 
@@ -380,8 +500,10 @@ class Study(commands.Cog):
             return False
         view = self._session_panel_views.get(user_id)
         if view is None or view.is_finished():
-            view = StudySessionControlsView(self, user_id, session["id"])
+            view = StudySessionControlsView(self, user_id, session["id"], is_paused=bool(session.get("is_paused")))
             self._session_panel_views[user_id] = view
+        else:
+            view.sync_state(bool(session.get("is_paused")))
         try:
             if session.get("live_kind") != "dm":
                 panel = self._private_panels.get(user_id)
@@ -431,7 +553,7 @@ class Study(commands.Cog):
 
     async def _publish_panel(self, interaction, session, *, delivery="private"):
         uid = interaction.user.id
-        view = StudySessionControlsView(self, uid, session["id"])
+        view = StudySessionControlsView(self, uid, session["id"], is_paused=bool(session.get("is_paused")))
         embed = await self.bot.db_worker.run(self._build_live_embed, session)
         if delivery == "dm":
             try:
@@ -486,23 +608,27 @@ class Study(commands.Cog):
             minutes = session["duration_minutes"]
             xp = session["xp_earned"]
             points = session.get("points_earned", minutes)
+            is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(uid)
 
             actual_xp = 0
             loot_drops: list[dict] = []
             if minutes >= 5:
                 actual_xp, loot_drops = await self._process_session_rewards(uid, session)
-            xp = actual_xp or xp
+            xp = 0 if is_lite else (actual_xp or xp)
+            points = 0 if is_lite else points
 
             user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
 
         ended_embed = discord.Embed(title="Session Complete", color=COLOR_SUCCESS)
         ended_embed.add_field(name="Duration", value=fmt_mins(minutes))
-        ended_embed.add_field(name="XP", value=f"+{xp}")
-        ended_embed.add_field(name="Points", value=f"+{points}")
+        if not is_lite:
+            ended_embed.add_field(name="XP", value=f"+{xp}")
+            ended_embed.add_field(name="Points", value=f"+{points}")
         await self._finish_panel(session, ended_embed)
 
         if minutes < 5:
-            await interaction.followup.send("⚠️ Session under 5 min — no rewards. Keep at it!", ephemeral=True)
+            msg = "⚠️ Session under 5 min. Keep at it!" if is_lite else "⚠️ Session under 5 min — no rewards. Keep at it!"
+            await interaction.followup.send(msg, ephemeral=True)
             return
 
         suggested_break = min(max(minutes // 5, 5), 30)
@@ -513,27 +639,30 @@ class Study(commands.Cog):
             color=0x57F287
         )
         embed.add_field(name="⏱️ Duration", value=fmt_mins(minutes), inline=True)
-        embed.add_field(name="⭐ XP Earned", value=f"+{xp}", inline=True)
-        embed.add_field(name="💎 Points", value=f"+{points} (total: {user['points']:,})", inline=True)
-        embed.add_field(name="🪙 Coins", value=str(user.get("coins", 0)), inline=True)
+        if not is_lite:
+            embed.add_field(name="⭐ XP Earned", value=f"+{xp}", inline=True)
+            embed.add_field(name="💎 Points", value=f"+{points} (total: {user['points']:,})", inline=True)
+            embed.add_field(name="🪙 Coins", value=str(user.get("coins", 0)), inline=True)
 
         paused_total = session.get("total_paused_seconds") or 0
         if paused_total > 60:
             embed.add_field(name="⏸️ Paused", value=fmt_secs(paused_total), inline=True)
 
-        bonuses = []
-        if minutes >= 25:  bonuses.append("🍅 Pomodoro (+25 XP)")
-        if minutes >= 60:  bonuses.append("🧠 Deep Work (+50 XP)")
-        if minutes >= 120: bonuses.append("🏃 Marathon (+100 XP)")
-        if bonuses:
-            embed.add_field(name="🏅 Bonuses", value="  ".join(bonuses), inline=False)
+        if not is_lite:
+            bonuses = []
+            if minutes >= 25:  bonuses.append("🍅 Pomodoro (+25 XP)")
+            if minutes >= 60:  bonuses.append("🧠 Deep Work (+50 XP)")
+            if minutes >= 120: bonuses.append("🏃 Marathon (+100 XP)")
+            if bonuses:
+                embed.add_field(name="🏅 Bonuses", value="  ".join(bonuses), inline=False)
 
         if session.get("notes"):
             embed.add_field(name="📝 Notes", value=session["notes"][:1000], inline=False)
 
-        loot_line = format_loot_summary(loot_drops)
-        if loot_line:
-            embed.add_field(name="🎁 Lucky loot (this session)", value=loot_line, inline=False)
+        if not is_lite:
+            loot_line = format_loot_summary(loot_drops)
+            if loot_line:
+                embed.add_field(name="🎁 Lucky loot (this session)", value=loot_line, inline=False)
 
         goal = (await self.bot.db_worker.run(lambda: self.bot.db.get_today_goal(uid)))
         today_iso = datetime.now(EST).date().isoformat()
@@ -705,6 +834,7 @@ class Study(commands.Cog):
             minutes = int(session.get("duration_minutes") or 0)
             base_xp = int(session.get("xp_earned") or 0)
             base_points = int(session.get("points_earned") or 0)
+            is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(user_id)
 
             actual_xp = 0
             loot_drops: list[dict] = []
@@ -712,32 +842,32 @@ class Study(commands.Cog):
                 actual_xp, loot_drops = await self._process_session_rewards(user_id, session)
 
         # Ensure we display the non-zero, post-reward XP where applicable.
-        xp_display = int(actual_xp or base_xp)
-        pts_display = int(base_points or (minutes if minutes >= 5 else 0))
+        xp_display = 0 if is_lite else int(actual_xp or base_xp)
+        pts_display = 0 if is_lite else int(base_points or (minutes if minutes >= 5 else 0))
 
         ended_embed = discord.Embed(title="Session Complete", color=COLOR_SUCCESS)
         ended_embed.add_field(name="Duration", value=fmt_mins(minutes))
-        ended_embed.add_field(name="XP", value=f"+{xp_display}")
-        ended_embed.add_field(name="Points", value=f"+{pts_display}")
+        if not is_lite:
+            ended_embed.add_field(name="XP", value=f"+{xp_display}")
+            ended_embed.add_field(name="Points", value=f"+{pts_display}")
         await self._finish_panel(session, ended_embed)
 
         if (await self.bot.db_worker.run(lambda: self.bot.db.get_dm_enabled(user_id, "inactivity_warnings"))):
             sid = int(session.get("id") or 0)
+            desc = f"Your session was stopped: {reason}\n\n**Duration:** {fmt_mins(minutes)}"
+            if not is_lite:
+                desc += f"\n**XP:** +{xp_display}\n**Points:** +{pts_display}"
             embed: dict = {
                 "title": "⏹️ Session Auto-Stopped",
-                "description": (
-                    f"Your session was stopped: {reason}\n\n"
-                    f"**Duration:** {fmt_mins(minutes)}\n"
-                    f"**XP:** +{xp_display}\n"
-                    f"**Points:** +{pts_display}"
-                ),
+                "description": desc,
                 "color": int(0xFEE75C),
             }
-            loot_line = format_loot_summary(loot_drops)
-            if loot_line:
-                embed["fields"] = [
-                    {"name": "🎁 Lucky loot (this session)", "value": loot_line, "inline": False}
-                ]
+            if not is_lite:
+                loot_line = format_loot_summary(loot_drops)
+                if loot_line:
+                    embed["fields"] = [
+                        {"name": "🎁 Lucky loot (this session)", "value": loot_line, "inline": False}
+                    ]
             if sid > 0:
                 (await self.bot.db_worker.run(lambda: self.bot.db.enqueue_outbox(
                     target_type="user",
@@ -933,7 +1063,7 @@ class Study(commands.Cog):
                         await badge_cog.check_vanguard_badge(user_id, total_rd)
                 daily_total = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_minutes_today(user_id)))
                 if daily_total >= 480:
-                    # Mandatory wellbeing DM: not tied to DM toggles; once per EST day when threshold is crossed.
+                    # Mandatory wellbeing DM: not tied to DM toggles; once per day in the deployment timezone when threshold is crossed.
                     wellbeing_key = "wellbeing_8h_sent_date"
                     today_est = now_est.date().isoformat()
                     if (await self.bot.db_worker.run(lambda: self.bot.db.get_setting(user_id, wellbeing_key, ""))) != today_est:
@@ -1021,10 +1151,17 @@ class Study(commands.Cog):
             existing = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
             if existing:
                 active_secs, _ = get_elapsed_and_paused(existing)
-                embed = discord.Embed(title="📚 Already Studying!", description=f"Session for **{existing['subject'] or 'General'}** is active.", color=0xFEE75C)
-                embed.add_field(name="Active Time", value=fmt_mins(active_secs // 60))
-                embed.set_footer(text="Use /study stop to end it first.")
-                await interaction.followup.send(embed=embed, ephemeral=True)
+                is_paused = bool(existing.get("is_paused"))
+                embed = discord.Embed(
+                    title="📚 Already Studying!",
+                    description=f"Session for **{existing['subject'] or 'General'}** is active.",
+                    color=0xFEE75C,
+                )
+                embed.add_field(name="Active Time", value=fmt_mins(active_secs // 60), inline=True)
+                embed.add_field(name="Status", value="⏸️ Paused" if is_paused else "🟢 Active", inline=True)
+                embed.set_footer(text="Use the controls below or /study stop to end it first.")
+                view = StudySessionControlsView(self, uid, existing["id"], is_paused=is_paused)
+                await interaction.followup.send(embed=embed, view=view, ephemeral=True)
                 return
 
             # Study Bounty activation: only for users who are actually in the allowlisted server(s).
@@ -1095,26 +1232,96 @@ class Study(commands.Cog):
             session = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
             if session:
                 await self._edit_live_session_message(uid, session=session)
-        await interaction.followup.send(f"✅ Switched to **{subject.strip()[:200] or 'General'}**.", ephemeral=True)
+        ctrl_view = (
+            StudySessionControlsView(self, uid, session["id"], is_paused=bool(session.get("is_paused")))
+            if session
+            else None
+        )
+        await interaction.followup.send(
+            f"✅ Switched to **{subject.strip()[:200] or 'General'}**.",
+            view=ctrl_view,
+            ephemeral=True,
+        )
 
-    @study_start.autocomplete("subject")
-    async def study_start_subject_autocomplete(
+    async def _subject_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        sessions = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_sessions(interaction.user.id, limit=50)))
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        sessions = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_sessions(uid, limit=50)))
+        blocks = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_schedule(uid)))
         seen: dict[str, int] = {}
         for s in sessions:
             subj = (s.get("subject") or "General").strip()
             if subj:
                 seen[subj] = seen.get(subj, 0) + 1
+        for b in blocks:
+            subj = (b.get("subject") or "").strip()
+            if subj and subj not in seen:
+                seen[subj] = 1
         sorted_subjects = sorted(seen.keys(), key=lambda x: (-seen[x], x))
         choices = []
         for subj in sorted_subjects:
             if current.lower() in subj.lower() or current == "":
                 label = f"{subj} ({seen[subj]}×)" if seen[subj] > 1 else subj
-                choices.append(app_commands.Choice(name=label[:100], value=subj))
+                choices.append(app_commands.Choice(name=label[:100], value=subj[:100]))
         return choices[:25]
+
+    async def _tags_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        uid = interaction.user.id
+        recent = (await self.bot.db_worker.run(lambda: self.bot.db.get_recent_tags(uid, limit=25)))
+        if not recent:
+            return []
+        if "," in current:
+            prefix_raw, partial_raw = current.rsplit(",", 1)
+            existing_parts = [p.strip() for p in prefix_raw.split(",") if p.strip()]
+            existing_lower = {p.lower() for p in existing_parts}
+            prefix = (", ".join(existing_parts) + ", ") if existing_parts else ""
+            partial = partial_raw.strip().lower()
+        else:
+            existing_lower = set()
+            prefix = ""
+            partial = current.strip().lower()
+
+        choices = []
+        for item in recent:
+            tag = (item.get("tag") or "").strip()
+            cnt = int(item.get("count") or 0)
+            if not tag or tag.lower() in existing_lower:
+                continue
+            if not partial or partial in tag.lower():
+                val = f"{prefix}{tag}"
+                if len(val) > 100:
+                    continue
+                label = f"{val} ({cnt}×)" if cnt > 1 else val
+                choices.append(app_commands.Choice(name=label[:100], value=val))
+        return choices[:25]
+
+    @study_start.autocomplete("subject")
+    async def study_start_subject_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._subject_autocomplete(interaction, current)
+
+    @study_switch.autocomplete("subject")
+    async def study_switch_subject_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._subject_autocomplete(interaction, current)
+
+    @study_start.autocomplete("tags")
+    async def study_start_tags_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._tags_autocomplete(interaction, current)
+
+    @study_switch.autocomplete("tags")
+    async def study_switch_tags_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._tags_autocomplete(interaction, current)
 
     @study.command(name="pause", description="Pause your session timer")
     async def study_pause(self, interaction: discord.Interaction):
@@ -1135,9 +1342,14 @@ class Study(commands.Cog):
         uid = interaction.user.id
         if not (await self.bot.db_worker.run(lambda: self.bot.db.add_session_note(uid, text))):
             await interaction.response.send_message("❌ No active session.", ephemeral=True); return
-        embed = discord.Embed(title="📝 Note Added", description=text, color=0x5865F2)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
         session = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
+        embed = discord.Embed(title="📝 Note Added", description=text, color=0x5865F2)
+        ctrl_view = (
+            StudySessionControlsView(self, uid, session["id"], is_paused=bool(session.get("is_paused")))
+            if session
+            else None
+        )
+        await interaction.response.send_message(embed=embed, view=ctrl_view, ephemeral=True)
         if session:
             await self._edit_live_session_message(uid, session=session)
 
@@ -1148,27 +1360,37 @@ class Study(commands.Cog):
     @study.command(name="extend", description="Add more minutes to your session target")
     @app_commands.describe(minutes="Extra minutes to add")
     async def study_extend(self, interaction: discord.Interaction, minutes: app_commands.Range[int, 5, 480]):
-        new_target = (await self.bot.db_worker.run(lambda: self.bot.db.extend_session_target(interaction.user.id, minutes)))
+        uid = interaction.user.id
+        new_target = (await self.bot.db_worker.run(lambda: self.bot.db.extend_session_target(uid, minutes)))
         if new_target is None:
             await interaction.response.send_message("❌ No active session.", ephemeral=True); return
         if new_target >= 10:
-            self._ensure_motivation_task(interaction.user.id)
+            self._ensure_motivation_task(uid)
+        session = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
         embed = discord.Embed(title="⏱️ Target Extended!", description=f"New target: **{fmt_mins(new_target)}**", color=0x57F287)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-        session = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(interaction.user.id)))
+        ctrl_view = (
+            StudySessionControlsView(self, uid, session["id"], is_paused=bool(session.get("is_paused")))
+            if session
+            else None
+        )
+        await interaction.response.send_message(embed=embed, view=ctrl_view, ephemeral=True)
         if session:
-            await self._edit_live_session_message(interaction.user.id, session=session)
+            await self._edit_live_session_message(uid, session=session)
 
     @study.command(name="status", description="Refresh your live session status")
     async def study_status(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         session = await self.bot.db_worker.run(self.bot.db.get_active_session, interaction.user.id)
         if not session:
-            await interaction.followup.send("No active session. Use /study start.", ephemeral=True)
+            await interaction.followup.send(
+                "No active session. Use /study start.",
+                view=NoActiveSessionView(self, interaction.user.id),
+                ephemeral=True,
+            )
             return
         # A fresh private card must not replace a durable DM's stored destination.
         if session.get("live_kind") == "dm":
-            view = StudySessionControlsView(self, interaction.user.id, session["id"])
+            view = StudySessionControlsView(self, interaction.user.id, session["id"], is_paused=bool(session.get("is_paused")))
             await interaction.followup.send(embed=await self.bot.db_worker.run(self._build_live_embed, session), view=view, ephemeral=True)
         else:
             await self._publish_panel(interaction, session)
@@ -1182,17 +1404,32 @@ class Study(commands.Cog):
             return
         await self._publish_panel(interaction, session, delivery="dm")
 
-    @study.command(name="history", description="View recent study sessions")
-    async def study_history(self, interaction: discord.Interaction):
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        sessions = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_sessions(interaction.user.id, limit=8)))
-        total = (await self.bot.db_worker.run(lambda: self.bot.db.get_total_study_minutes(interaction.user.id)))
+    async def _build_study_history_embed(
+        self,
+        uid: int,
+        *,
+        page: int = 0,
+        subject_filter: str | None = None,
+        per_page: int = 6,
+    ) -> tuple[discord.Embed, list[dict], int, int]:
+        sessions = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_sessions(uid, limit=40)))
+        total = (await self.bot.db_worker.run(lambda: self.bot.db.get_total_study_minutes(uid)))
 
-        embed = discord.Embed(title="📚 Study History", color=0x5865F2)
-        if not sessions:
-            embed.description = "No sessions yet! Use `/study start`."
+        filtered = [
+            s for s in sessions
+            if not subject_filter or (s.get("subject") or "General") == subject_filter
+        ]
+        total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        slice_rows = filtered[page * per_page : (page + 1) * per_page]
+
+        is_lite = getattr(self.bot, "is_lite_user", lambda _uid: _uid in LITE_USER_IDS)(uid)
+        title = f"📚 Study History — {subject_filter}" if subject_filter else "📚 Study History"
+        embed = discord.Embed(title=title, color=0x5865F2)
+        if not slice_rows:
+            embed.description = "No sessions found! Use `/study start`."
         else:
-            for s in sessions:
+            for s in slice_rows:
                 try:
                     started_utc = parse_stored(s["started_at"]).replace(tzinfo=timezone.utc)
                     date_est = fmt_weekday_datetime_us_est(started_utc)
@@ -1204,67 +1441,108 @@ class Study(commands.Cog):
                     stars = "⭐" * s["focus_rating"]
                     rating_str = f" · {stars}"
                 pts = s.get("points_earned", s.get("duration_minutes", 0))
+                xp_part = "" if is_lite else f" · ⭐ {s['xp_earned']} XP"
+                val_lines = [f"⏱️ {fmt_mins(s['duration_minutes'])}{paused_note}{xp_part} · 💎 {pts} pts{rating_str}"]
+                raw_tags = [t.strip() for t in (s.get("tags") or "").split(",") if t.strip()]
+                if raw_tags:
+                    val_lines.append("🏷️ " + " ".join(f"`{t}`" for t in raw_tags[:5]))
+                note_txt = (s.get("notes") or "").strip()
+                if note_txt:
+                    snippet = note_txt[:80] + ("…" if len(note_txt) > 80 else "")
+                    val_lines.append(f"📝 _{snippet}_")
                 embed.add_field(
-                    name=f"📅 {date_est} {EST.key} — {s['subject'] or 'General'}{'📝' if s.get('notes') else ''}",
-                    value=f"⏱️ {fmt_mins(s['duration_minutes'])}{paused_note} · ⭐ {s['xp_earned']} XP · 💎 {pts} pts{rating_str}",
-                    inline=False
+                    name=f"📅 {date_est} EST — {s['subject'] or 'General'}{' 📝' if note_txt else ''}",
+                    value="\n".join(val_lines),
+                    inline=False,
                 )
-        embed.set_footer(text=f"Total study time: {fmt_mins(total)}")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        footer_parts = [f"Page {page + 1}/{total_pages}", f"Total study time: {fmt_mins(total)}"]
+        if subject_filter:
+            filt_mins = sum(int(s.get("duration_minutes") or 0) for s in filtered)
+            footer_parts.insert(1, f"{subject_filter}: {fmt_mins(filt_mins)} ({len(filtered)} sessions)")
+        embed.set_footer(text=" • ".join(footer_parts))
+        return embed, sessions, page, total_pages
+
+    @study.command(name="history", description="View recent study sessions")
+    async def study_history(self, interaction: discord.Interaction):
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        embed, sessions, page, total_pages = await self._build_study_history_embed(uid, page=0)
+        view = StudyHistoryView(self, uid, sessions, page=page, total_pages=total_pages, subject_filter=None)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     # ──── /streak & /goals ────────────────────────────────────────────────────
 
-    @app_commands.command(name="streak", description="View your study streak and stats")
-    async def streak(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        uid = interaction.user.id
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
-        await self.bot._check_adaptive_goal(uid)
-
+    async def _build_streak_embed(self, uid: int, author) -> discord.Embed:
         user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         total = (await self.bot.db_worker.run(lambda: self.bot.db.get_total_study_minutes(uid)))
         weekly = (await self.bot.db_worker.run(lambda: self.bot.db.get_weekly_study_minutes(uid)))
+        today_iso = datetime.now(EST).date().isoformat()
+        today_mins = (await self.bot.db_worker.run(lambda: self.bot.db.get_study_minutes_on_date(uid, today_iso)))
+        active = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
+        if active:
+            active_secs, _ = get_elapsed_and_paused(active)
+            today_mins += active_secs // 60
+        goal = (await self.bot.db_worker.run(lambda: self.bot.db.get_today_goal(uid)))
         avg_rating = (await self.bot.db_worker.run(lambda: self.bot.db.get_average_focus_rating(uid)))
         freezes = (await self.bot.db_worker.run(lambda: self.bot.db.get_freezes(uid)))
 
         s = user["streak"]
-        if s>=30:   tier,color="🏆 Legendary",0xFFD700
-        elif s>=14: tier,color="💎 Diamond",0x4FC3F7
-        elif s>=7:  tier,color="🔥 On Fire",0xFF6B35
-        elif s>=3:  tier,color="⚡ Building",0xFEE75C
-        elif s>=1:  tier,color="🌱 Starting",0x57F287
-        else:       tier,color="😴 Inactive",0x747F8D
+        if s >= 30:   tier, color = "🏆 Legendary", 0xFFD700
+        elif s >= 14: tier, color = "💎 Diamond", 0x4FC3F7
+        elif s >= 7:  tier, color = "🔥 On Fire", 0xFF6B35
+        elif s >= 3:  tier, color = "⚡ Building", 0xFEE75C
+        elif s >= 1:  tier, color = "🌱 Starting", 0x57F287
+        else:         tier, color = "😴 Inactive", 0x747F8D
 
+        is_lite = getattr(self.bot, "is_lite_user", lambda _uid: _uid in LITE_USER_IDS)(uid)
         embed = discord.Embed(title=f"🔥 Study Streak — {tier}", color=color)
-        embed.set_author(name=str(interaction.user), icon_url=interaction.user.display_avatar.url)
+        avatar_url = getattr(getattr(author, "display_avatar", None), "url", None)
+        embed.set_author(name=str(author), icon_url=avatar_url)
         embed.add_field(name="Current Streak", value=f"🔥 **{s} days**", inline=True)
         embed.add_field(name="Longest Streak", value=f"🏆 **{user['longest_streak']} days**", inline=True)
 
         freeze_display = f"🧊 ×{freezes['count']}" if freezes["count"] > 0 else "None"
         embed.add_field(name="Streak Freezes", value=freeze_display, inline=True)
 
-        embed.add_field(name="Total XP", value=f"⭐ {user['total_xp']:,}", inline=True)
+        today_val = fmt_mins(today_mins) if goal <= 0 else f"{fmt_mins(today_mins)} / {fmt_mins(goal)}"
+        embed.add_field(name="📌 Today", value=today_val, inline=True)
         embed.add_field(name="This Week", value=fmt_mins(weekly), inline=True)
         embed.add_field(name="All Time", value=fmt_mins(total), inline=True)
-        embed.add_field(name="💎 Points", value=f"{user['points']:,}", inline=True)
-        embed.add_field(name="🪙 Coins", value=str(user.get("coins", 0)), inline=True)
+        if not is_lite:
+            embed.add_field(name="Total XP", value=f"⭐ {user['total_xp']:,}", inline=True)
+            embed.add_field(name="💎 Points", value=f"{user['points']:,}", inline=True)
+            embed.add_field(name="🪙 Coins", value=str(user.get("coins", 0)), inline=True)
         if avg_rating:
             stars = "⭐" * round(avg_rating)
             embed.add_field(name="🎯 Avg Focus", value=f"{stars} {avg_rating}/5", inline=True)
 
-        embed.set_footer(text="Sat/Sun never break your streak • Study ≥20m on weekends to earn freezes")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        embed.set_footer(text=f"Sat/Sun never break your streak • Study ≥20m on weekends to earn freezes • {USER_NAV_FOOTER}")
+        return embed
+
+    @app_commands.command(name="streak", description="View your study streak and stats")
+    async def streak(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        check_fn = getattr(self.bot, "_check_adaptive_goal", None)
+        if check_fn:
+            await check_fn(uid)
+        embed = await self._build_streak_embed(uid, interaction.user)
+        view = StreakView(self, uid)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     goals = app_commands.Group(name="goals", description="Manage your study goals")
 
     @goals.command(name="set", description="Set your default daily study goal")
     @app_commands.describe(minutes="Minutes per day (e.g. 90)")
     async def goals_set(self, interaction: discord.Interaction, minutes: app_commands.Range[int, 5, 720]):
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        (await self.bot.db_worker.run(lambda: self.bot.db.set_daily_goal(interaction.user.id, minutes)))
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        (await self.bot.db_worker.run(lambda: self.bot.db.set_daily_goal(uid, minutes)))
+        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         embed = discord.Embed(title="🎯 Daily Goal Set!", description=f"Your default goal is **{fmt_mins(minutes)}**.", color=0x57F287)
         embed.set_footer(text="Set per-day goals with /goals set-day")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(embed=embed, view=GoalsView(self, uid, user, mode="view"), ephemeral=True)
 
     @goals.command(name="set-day", description="Set a goal for a specific day of the week")
     @app_commands.describe(day="Day of the week", minutes="Goal in minutes (0 = rest day, no tracking)")
@@ -1278,20 +1556,21 @@ class Study(commands.Cog):
         app_commands.Choice(name="Sunday", value="sun"),
     ])
     async def goals_set_day(self, interaction: discord.Interaction, day: str, minutes: app_commands.Range[int, 0, 720]):
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        (await self.bot.db_worker.run(lambda: self.bot.db.set_day_goal(interaction.user.id, day, minutes)))
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        (await self.bot.db_worker.run(lambda: self.bot.db.set_day_goal(uid, day, minutes)))
+        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         if minutes == 0:
             msg = f"🛌 **{day.capitalize()}** is now a rest day — no goal tracking that day."
         else:
             msg = f"🎯 **{day.capitalize()}** goal set to **{fmt_mins(minutes)}**."
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.response.send_message(msg, view=GoalsView(self, uid, user, mode="view"), ephemeral=True)
 
-    @goals.command(name="view", description="View all your daily goals")
-    async def goals_view(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
-        await self.bot._check_adaptive_goal(interaction.user.id)
-        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(interaction.user.id)))
+    async def _build_goals_view_embed(self, uid: int) -> tuple[discord.Embed, dict]:
+        check_fn = getattr(self.bot, "_check_adaptive_goal", None)
+        if check_fn:
+            await check_fn(uid)
+        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         default = user["daily_goal_minutes"]
         days = [("Mon","mon"),("Tue","tue"),("Wed","wed"),("Thu","thu"),("Fri","fri"),("Sat","sat"),("Sun","sun")]
         embed = discord.Embed(title="🎯 Your Goals", color=0x5865F2)
@@ -1307,16 +1586,15 @@ class Study(commands.Cog):
         embed.add_field(name="Per-Day", value="\n".join(lines), inline=False)
         adaptive = "✅ On" if user.get("adaptive_goals", 1) else "❌ Off"
         embed.add_field(name="Adaptive Suggestions", value=adaptive, inline=True)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        return embed, user
 
-    @goals.command(name="progress", description="Check today's study progress")
-    async def goals_progress(self, interaction: discord.Interaction):
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
+    async def _build_goals_progress_embed(self, uid: int) -> tuple[discord.Embed, dict]:
+        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         today_iso = datetime.now(EST).date().isoformat()
-        today_mins = (await self.bot.db_worker.run(lambda: self.bot.db.get_study_minutes_on_date(interaction.user.id, today_iso)))
-        goal = (await self.bot.db_worker.run(lambda: self.bot.db.get_today_goal(interaction.user.id)))
+        today_mins = (await self.bot.db_worker.run(lambda: self.bot.db.get_study_minutes_on_date(uid, today_iso)))
+        goal = (await self.bot.db_worker.run(lambda: self.bot.db.get_today_goal(uid)))
 
-        active = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(interaction.user.id)))
+        active = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_session(uid)))
         if active:
             active_secs, _ = get_elapsed_and_paused(active)
             today_mins += active_secs // 60
@@ -1325,8 +1603,7 @@ class Study(commands.Cog):
             embed = discord.Embed(title="🛌 Rest Day", description="No goal set for today — enjoy the break!", color=0x747F8D)
             if today_mins > 0:
                 embed.add_field(name="Studied anyway?", value=f"Nice! {fmt_mins(today_mins)} logged.", inline=False)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
+            return embed, user
 
         pct = min(int(today_mins / goal * 100), 100)
         bar = "█" * (pct // 5) + "░" * (20 - pct // 5)
@@ -1344,7 +1621,424 @@ class Study(commands.Cog):
                 value=f"**{active['subject']}** — {fmt_mins(active_mins)}" + (" ⏸️" if active.get("is_paused") else ""),
                 inline=False
             )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return embed, user
+
+    @goals.command(name="view", description="View all your daily goals")
+    async def goals_view(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        embed, user = await self._build_goals_view_embed(uid)
+        view = GoalsView(self, uid, user, mode="view")
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    @goals.command(name="progress", description="Check today's study progress")
+    async def goals_progress(self, interaction: discord.Interaction):
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
+        embed, user = await self._build_goals_progress_embed(uid)
+        view = GoalsView(self, uid, user, mode="progress")
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+class _HistorySubjectFilterSelect(discord.ui.Select):
+    def __init__(self, parent_view: "StudyHistoryView", sessions: list[dict], current_filter: str | None):
+        self.parent_view = parent_view
+        counts: dict[str, int] = {}
+        for s in sessions:
+            subj = (s.get("subject") or "General").strip() or "General"
+            counts[subj] = counts.get(subj, 0) + 1
+        options = [
+            discord.SelectOption(
+                label=f"All Subjects ({len(sessions)} sessions)",
+                value="__all__",
+                emoji="📚",
+                default=(current_filter is None),
+            )
+        ]
+        for subj, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:24]:
+            options.append(
+                discord.SelectOption(
+                    label=f"{subj[:80]} ({cnt})",
+                    value=subj[:100],
+                    emoji="📖",
+                    default=(current_filter == subj),
+                )
+            )
+        super().__init__(placeholder="🔍 Filter by subject...", min_values=1, max_values=1, options=options, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.parent_view.user_id:
+            await interaction.response.send_message("Not your study history.", ephemeral=True)
+            return
+        val = self.values[0]
+        subj_filter = None if val == "__all__" else val
+        embed, sessions, page, total_pages = await self.parent_view.cog._build_study_history_embed(
+            self.parent_view.user_id, page=0, subject_filter=subj_filter
+        )
+        new_view = StudyHistoryView(
+            self.parent_view.cog,
+            self.parent_view.user_id,
+            sessions,
+            page=page,
+            total_pages=total_pages,
+            subject_filter=subj_filter,
+        )
+        await interaction.response.edit_message(embed=embed, view=new_view)
+
+
+class StudyHistoryView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "Study",
+        user_id: int,
+        sessions: list[dict],
+        *,
+        page: int = 0,
+        total_pages: int = 1,
+        subject_filter: str | None = None,
+    ):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.page = page
+        self.total_pages = total_pages
+        self.subject_filter = subject_filter
+        if sessions:
+            self.add_item(_HistorySubjectFilterSelect(self, sessions, subject_filter))
+        self.prev_btn.disabled = page <= 0
+        self.next_btn.disabled = page >= total_pages - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your study history.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Prev", style=discord.ButtonStyle.secondary, emoji="◀️", row=1)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, sessions, page, total_pages = await self.cog._build_study_history_embed(
+            self.user_id, page=max(0, self.page - 1), subject_filter=self.subject_filter
+        )
+        new_view = StudyHistoryView(
+            self.cog, self.user_id, sessions, page=page, total_pages=total_pages, subject_filter=self.subject_filter
+        )
+        await interaction.response.edit_message(embed=embed, view=new_view)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, emoji="▶️", row=1)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, sessions, page, total_pages = await self.cog._build_study_history_embed(
+            self.user_id, page=self.page + 1, subject_filter=self.subject_filter
+        )
+        new_view = StudyHistoryView(
+            self.cog, self.user_id, sessions, page=page, total_pages=total_pages, subject_filter=self.subject_filter
+        )
+        await interaction.response.edit_message(embed=embed, view=new_view)
+
+    @discord.ui.button(label="Start Session", style=discord.ButtonStyle.success, emoji="▶️", row=1)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(
+            StartStudyModal(self.cog.bot, self.user_id, default_subject=self.subject_filter or "General")
+        )
+
+    @discord.ui.button(label="Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=1)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        stats_cog = self.cog.bot.cogs.get("Stats")
+        if stats_cog and hasattr(stats_cog, "_build_stats_embed"):
+            from cogs.stats import StatsDashboardView
+            embed = await stats_cog._build_stats_embed(interaction, self.user_id)
+            await interaction.response.edit_message(
+                embed=embed,
+                view=StatsDashboardView(stats_cog, self.user_id, active_tab="overview"),
+            )
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=1)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, sessions, page, total_pages = await self.cog._build_study_history_embed(
+            self.user_id, page=self.page, subject_filter=self.subject_filter
+        )
+        new_view = StudyHistoryView(
+            self.cog, self.user_id, sessions, page=page, total_pages=total_pages, subject_filter=self.subject_filter
+        )
+        await interaction.response.edit_message(embed=embed, view=new_view)
+
+    @discord.ui.button(label="Streak", style=discord.ButtonStyle.secondary, emoji="🔥", row=2)
+    async def streak_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_streak_embed(self.user_id, interaction.user)
+        await interaction.response.edit_message(embed=embed, view=StreakView(self.cog, self.user_id))
+
+    @discord.ui.button(label="Today's Goal", style=discord.ButtonStyle.secondary, emoji="🎯", row=2)
+    async def goal_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        await interaction.response.edit_message(
+            embed=embed, view=GoalsView(self.cog, self.user_id, user, mode="progress")
+        )
+
+
+class NoActiveSessionView(discord.ui.View):
+    def __init__(self, cog: "Study", user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.success, emoji="▶️", row=0)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(StartStudyModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Start Pomodoro", style=discord.ButtonStyle.primary, emoji="🍅", row=0)
+    async def start_pomo_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.today import QuickPomoModal
+        await interaction.response.send_modal(QuickPomoModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Study History", style=discord.ButtonStyle.secondary, emoji="📜", row=0)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, sessions, page, total_pages = await self.cog._build_study_history_embed(self.user_id, page=0)
+        view = StudyHistoryView(self.cog, self.user_id, sessions, page=page, total_pages=total_pages)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Today's Goal", style=discord.ButtonStyle.secondary, emoji="🎯", row=0)
+    async def goal_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=GoalsView(self.cog, self.user_id, user, mode="progress"),
+        )
+
+    @discord.ui.button(label="Streak", style=discord.ButtonStyle.secondary, emoji="🔥", row=0)
+    async def streak_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_streak_embed(self.user_id, interaction.user)
+        await interaction.response.edit_message(content=None, embed=embed, view=StreakView(self.cog, self.user_id))
+
+
+class EditGoalsModal(discord.ui.Modal, title="Edit Study Goals"):
+    def __init__(self, cog: "Study", user_id: int, cur_default: int, *, mode: str = "view"):
+        super().__init__(title="Edit Study Goals")
+        self.cog = cog
+        self.user_id = user_id
+        self.mode = mode
+        self.default_input = discord.ui.TextInput(
+            label="Default Daily Goal (minutes, 5–720)",
+            default=str(cur_default),
+            max_length=4,
+            required=True,
+        )
+        self.day_input = discord.ui.TextInput(
+            label="Day Override (optional: mon..sun)",
+            placeholder="e.g. sat or fri (leave blank to skip)",
+            max_length=10,
+            required=False,
+        )
+        self.day_mins_input = discord.ui.TextInput(
+            label="Day Goal (0=rest, 5–720, or 'clear')",
+            placeholder="0 for rest day, or 'clear' to use default",
+            max_length=10,
+            required=False,
+        )
+        self.add_item(self.default_input)
+        self.add_item(self.day_input)
+        self.add_item(self.day_mins_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your goals.", ephemeral=True)
+            return
+        try:
+            def_mins = int((self.default_input.value or "").strip())
+            if not (5 <= def_mins <= 720):
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("❌ Default goal must be between **5** and **720** minutes.", ephemeral=True)
+            return
+
+        day_raw = (self.day_input.value or "").strip().lower()[:3]
+        day_mins_raw = (self.day_mins_input.value or "").strip().lower()
+        valid_days = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+        day_msg = ""
+        if day_raw:
+            if day_raw not in valid_days:
+                await interaction.response.send_message("❌ Day must be one of `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`.", ephemeral=True)
+                return
+            if day_mins_raw in ("clear", "default", "none", ""):
+                (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_day_goal(self.user_id, day_raw, None)))
+                day_msg = f" • Cleared **{day_raw.capitalize()}** override"
+            else:
+                try:
+                    d_mins = int(day_mins_raw)
+                    if not (0 <= d_mins <= 720):
+                        raise ValueError
+                except ValueError:
+                    await interaction.response.send_message("❌ Day override minutes must be **0** (rest day), **5–720**, or `clear`.", ephemeral=True)
+                    return
+                (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_day_goal(self.user_id, day_raw, d_mins)))
+                day_msg = f" • **{day_raw.capitalize()}** set to {'Rest Day' if d_mins == 0 else fmt_mins(d_mins)}"
+
+        (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_daily_goal(self.user_id, def_mins)))
+        if self.mode == "progress":
+            embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        else:
+            embed, user = await self.cog._build_goals_view_embed(self.user_id)
+        new_view = GoalsView(self.cog, self.user_id, user, mode=self.mode)
+        await interaction.response.edit_message(
+            content=f"✅ Default goal set to **{fmt_mins(def_mins)}**{day_msg}.",
+            embed=embed,
+            view=new_view,
+        )
+
+
+class StreakView(discord.ui.View):
+    def __init__(self, cog: "Study", user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.success, emoji="▶️", row=0)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your streak view.", ephemeral=True)
+            return
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(StartStudyModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your streak view.", ephemeral=True)
+            return
+        embed = await self.cog._build_streak_embed(self.user_id, interaction.user)
+        await interaction.response.edit_message(embed=embed, view=StreakView(self.cog, self.user_id))
+
+    @discord.ui.button(label="Today's Goal", style=discord.ButtonStyle.primary, emoji="🎯", row=0)
+    async def goal_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your streak view.", ephemeral=True)
+            return
+        embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        await interaction.response.edit_message(embed=embed, view=GoalsView(self.cog, self.user_id, user, mode="progress"))
+
+    @discord.ui.button(label="Study History", style=discord.ButtonStyle.secondary, emoji="📜", row=0)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your streak view.", ephemeral=True)
+            return
+        embed, sessions, page, total_pages = await self.cog._build_study_history_embed(self.user_id, page=0)
+        view = StudyHistoryView(self.cog, self.user_id, sessions, page=page, total_pages=total_pages)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    @discord.ui.button(label="Full Dashboard", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your streak view.", ephemeral=True)
+            return
+        stats_cog = self.cog.bot.cogs.get("Stats")
+        if not stats_cog or not hasattr(stats_cog, "_build_stats_embed"):
+            await interaction.response.send_message("Stats cog unavailable.", ephemeral=True)
+            return
+        from cogs.stats import StatsDashboardView
+        embed = await stats_cog._build_stats_embed(interaction, self.user_id)
+        await interaction.response.edit_message(embed=embed, view=StatsDashboardView(stats_cog, self.user_id, active_tab="overview"))
+
+
+class GoalsView(discord.ui.View):
+    def __init__(self, cog: "Study", user_id: int, user_row: dict, *, mode: str = "view"):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.user_row = user_row or {}
+        self.mode = mode
+        self.progress_btn.style = discord.ButtonStyle.success if mode == "progress" else discord.ButtonStyle.secondary
+        self.view_btn.style = discord.ButtonStyle.success if mode == "view" else discord.ButtonStyle.secondary
+        adaptive_on = bool(self.user_row.get("adaptive_goals", 1))
+        self.adaptive_btn.label = f"Adaptive: {'On' if adaptive_on else 'Off'}"
+        has_overrides = any(
+            self.user_row.get(f"goal_{k}") is not None
+            for k in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+        )
+        self.clear_overrides_btn.disabled = not has_overrides
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your goals.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Today's Progress", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
+    async def progress_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        new_view = GoalsView(self.cog, self.user_id, user, mode="progress")
+        await interaction.response.edit_message(content=None, embed=embed, view=new_view)
+
+    @discord.ui.button(label="All Goals", style=discord.ButtonStyle.secondary, emoji="🎯", row=0)
+    async def view_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed, user = await self.cog._build_goals_view_embed(self.user_id)
+        new_view = GoalsView(self.cog, self.user_id, user, mode="view")
+        await interaction.response.edit_message(content=None, embed=embed, view=new_view)
+
+    @discord.ui.button(label="Edit Goals", style=discord.ButtonStyle.primary, emoji="✏️", row=0)
+    async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cur_default = int(self.user_row.get("daily_goal_minutes") or 60)
+        await interaction.response.send_modal(EditGoalsModal(self.cog, self.user_id, cur_default, mode=self.mode))
+
+    @discord.ui.button(label="Adaptive: On", style=discord.ButtonStyle.secondary, emoji="🤖", row=0)
+    async def adaptive_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cur = bool(self.user_row.get("adaptive_goals", 1))
+        new_val = not cur
+        (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_adaptive_goals(self.user_id, new_val)))
+        if self.mode == "progress":
+            embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        else:
+            embed, user = await self.cog._build_goals_view_embed(self.user_id)
+        new_view = GoalsView(self.cog, self.user_id, user, mode=self.mode)
+        await interaction.response.edit_message(
+            content=f"🤖 Adaptive goal suggestions turned **{'ON' if new_val else 'OFF'}**.",
+            embed=embed,
+            view=new_view,
+        )
+
+    @discord.ui.button(label="Clear Day Overrides", style=discord.ButtonStyle.danger, emoji="🧹", row=0)
+    async def clear_overrides_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        for k in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+            (await self.cog.bot.db_worker.run(lambda dk=k: self.cog.bot.db.set_day_goal(self.user_id, dk, None)))
+        if self.mode == "progress":
+            embed, user = await self.cog._build_goals_progress_embed(self.user_id)
+        else:
+            embed, user = await self.cog._build_goals_view_embed(self.user_id)
+        new_view = GoalsView(self.cog, self.user_id, user, mode=self.mode)
+        await interaction.response.edit_message(
+            content="🧹 Cleared all per-day goal overrides (all days now use your default goal).",
+            embed=embed,
+            view=new_view,
+        )
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.success, emoji="▶️", row=1)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(StartStudyModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Streak", style=discord.ButtonStyle.secondary, emoji="🔥", row=1)
+    async def streak_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_streak_embed(self.user_id, interaction.user)
+        await interaction.response.edit_message(content=None, embed=embed, view=StreakView(self.cog, self.user_id))
+
+    @discord.ui.button(label="Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=1)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        stats_cog = self.cog.bot.cogs.get("Stats")
+        if stats_cog and hasattr(stats_cog, "_build_stats_embed"):
+            from cogs.stats import StatsDashboardView
+            embed = await stats_cog._build_stats_embed(interaction, self.user_id)
+            await interaction.response.edit_message(
+                content=None,
+                embed=embed,
+                view=StatsDashboardView(stats_cog, self.user_id, active_tab="overview"),
+            )
 
 
 # ─── Inactivity View ─────────────────────────────────────────────────────────
@@ -1406,9 +2100,15 @@ class SessionRatingView(discord.ui.View):
         self.message: discord.Message | None = None
         for rating in range(1, 6):
             label = f"{'⭐' * rating}"
-            btn = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+            btn = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=0)
             btn.callback = self._make_callback(rating)
             self.add_item(btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This session rating belongs to another user.", ephemeral=True)
+            return False
+        return True
 
     async def on_timeout(self):
         if self.message:
@@ -1436,6 +2136,59 @@ class SessionRatingView(discord.ui.View):
             self.stop()
         return callback
 
+    @discord.ui.button(label="Skip Rating", style=discord.ButtonStyle.secondary, emoji="⏭️", row=1)
+    async def skip_rating_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = BreakSuggestionView(self.bot, self.user_id, self.break_mins)
+        embed = discord.Embed(
+            title="☕ Take a Break?",
+            description=f"Suggested break: **{self.break_mins} min** — or pick a custom timer below.",
+            color=0x5865F2,
+        )
+        await interaction.response.edit_message(embed=embed, view=view)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
+        self.stop()
+
+
+class PostSessionNavView(discord.ui.View):
+    def __init__(self, bot, user_id: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Start Another Session", style=discord.ButtonStyle.success, emoji="▶️", row=0)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(StartStudyModal(self.bot, self.user_id))
+
+    @discord.ui.button(label="Study History", style=discord.ButtonStyle.secondary, emoji="📜", row=0)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        study_cog = self.bot.cogs.get("Study")
+        if study_cog:
+            embed, sessions, page, total_pages = await study_cog._build_study_history_embed(self.user_id, page=0)
+            view = StudyHistoryView(study_cog, self.user_id, sessions, page=page, total_pages=total_pages)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    @discord.ui.button(label="Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        stats_cog = self.bot.cogs.get("Stats")
+        if stats_cog and hasattr(stats_cog, "_build_stats_embed"):
+            from cogs.stats import StatsDashboardView
+            embed = await stats_cog._build_stats_embed(interaction, self.user_id)
+            await interaction.response.send_message(
+                embed=embed,
+                view=StatsDashboardView(stats_cog, self.user_id, active_tab="overview"),
+                ephemeral=True,
+            )
+
 
 class BreakSuggestionView(discord.ui.View):
     def __init__(self, bot, user_id: int, suggested_mins: int):
@@ -1444,6 +2197,19 @@ class BreakSuggestionView(discord.ui.View):
         self.user_id = user_id
         self.suggested_mins = suggested_mins
         self.message: discord.Message | None = None
+        self.start_break.label = f"Suggested ({suggested_mins}m)"
+        if suggested_mins == 5:
+            self.remove_item(self.break_5_btn)
+        elif suggested_mins == 10:
+            self.remove_item(self.break_10_btn)
+        elif suggested_mins == 15:
+            self.remove_item(self.break_15_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This break timer belongs to another user.", ephemeral=True)
+            return False
+        return True
 
     async def on_timeout(self):
         if self.message:
@@ -1452,18 +2218,33 @@ class BreakSuggestionView(discord.ui.View):
             except Exception:
                 pass
 
-    @discord.ui.button(label="Start break timer", style=discord.ButtonStyle.secondary, emoji="☕")
-    async def start_break(self, interaction: discord.Interaction, button: discord.ui.Button):
-        fire_at = datetime.now(timezone.utc) + timedelta(seconds=self.suggested_mins * 60)
+    async def _start_break_for_mins(self, interaction: discord.Interaction, mins: int):
+        fire_at = datetime.now(timezone.utc) + timedelta(seconds=mins * 60)
         rid = (await self.bot.db_worker.run(lambda: self.bot.db.add_reminder(self.user_id, "☕ Break over! Time to get back to studying.", fire_at)))
         self.bot._add_reminder_job({"id": rid, "user_id": self.user_id, "message": "☕ Break over!", "fire_at": fire_at})
-        embed = discord.Embed(title=f"☕ Break timer started — {self.suggested_mins} min", description="I'll DM you when it's time!", color=0x57F287)
-        await interaction.response.edit_message(embed=embed, view=None)
+        embed = discord.Embed(title=f"☕ Break timer started — {mins} min", description="I'll DM you when it's time!", color=0x57F287)
+        await interaction.response.edit_message(embed=embed, view=PostSessionNavView(self.bot, self.user_id))
         self.stop()
 
-    @discord.ui.button(label="No break needed", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Start break timer", style=discord.ButtonStyle.primary, emoji="☕", row=0)
+    async def start_break(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._start_break_for_mins(interaction, self.suggested_mins)
+
+    @discord.ui.button(label="5m", style=discord.ButtonStyle.secondary, emoji="⏱️", row=0)
+    async def break_5_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._start_break_for_mins(interaction, 5)
+
+    @discord.ui.button(label="10m", style=discord.ButtonStyle.secondary, emoji="⏱️", row=0)
+    async def break_10_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._start_break_for_mins(interaction, 10)
+
+    @discord.ui.button(label="15m", style=discord.ButtonStyle.secondary, emoji="⏱️", row=0)
+    async def break_15_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._start_break_for_mins(interaction, 15)
+
+    @discord.ui.button(label="No break needed", style=discord.ButtonStyle.secondary, row=0)
     async def no_break(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(view=None)
+        await interaction.response.edit_message(view=PostSessionNavView(self.bot, self.user_id))
         self.stop()
 
 

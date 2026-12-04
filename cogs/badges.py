@@ -298,48 +298,163 @@ class Badges(commands.Cog):
         if total >= 5000:
             await self._try_award(user_id, "venture_capitalist", 5000)
 
-    @app_commands.command(name="badges", description="View your earned badges")
+    async def _build_badges_embed(self, uid: int, *, category: str | None = None) -> tuple[discord.Embed | None, list[dict], list[str]]:
+        earned = (await self.bot.db_worker.run(lambda: self.bot.db.get_badges(uid)))
+        if not earned:
+            return None, [], []
+
+        highest_by_key: dict[str, dict] = {}
+        for b in earned:
+            key = b["badge_key"]
+            if key not in highest_by_key or int(b.get("tier") or 1) > int(highest_by_key[key].get("tier") or 1):
+                highest_by_key[key] = b
+
+        by_cat: dict[str, list[str]] = {}
+        for key, b in highest_by_key.items():
+            info = BADGE_REGISTRY.get(key, {})
+            cat = info.get("cat", "Unknown")
+            if category and cat != category:
+                continue
+            by_cat.setdefault(cat, [])
+            name = info.get("name", key)
+            tier_str = f" (T{b['tier']})" if int(b.get("tier") or 1) > 1 else ""
+            by_cat[cat].append(f"**{name}**{tier_str}")
+
+        title_suffix = f" — {category}" if category else ""
+        embed = discord.Embed(
+            title=f"🏅 Your Badges{title_suffix}",
+            description=f"**{len(highest_by_key)}/{len(BADGE_REGISTRY)}** unique badges unlocked",
+            color=COLOR_GOLD,
+        )
+        if by_cat:
+            for cat, badges in by_cat.items():
+                emoji = BADGE_EMOJIS.get(cat, "🏅")
+                embed.add_field(name=f"{emoji} {cat}", value="\n".join(badges), inline=True)
+        elif category:
+            embed.add_field(name=f"{BADGE_EMOJIS.get(category, '🏅')} {category}", value="_No badges earned in this category yet._", inline=False)
+
+        featured = (await self.bot.db_worker.run(lambda: self.bot.db.get_featured_badges(uid)))
+        if featured:
+            feat_names = [BADGE_REGISTRY.get(fk, {}).get("name", fk) for fk in featured]
+            embed.set_footer(text=f"Featured: {', '.join(feat_names)}")
+        else:
+            embed.set_footer(text="Select up to 3 badges below to feature on your /profile!")
+
+        return embed, list(highest_by_key.values()), featured
+
+    async def _build_badge_progress_embed(self, uid: int, *, category: str | None = None) -> tuple[discord.Embed, list[dict], list[str]]:
+        def _snap():
+            db = self.bot.db
+            user = db.get_user(uid) or {}
+            earned = db.get_badges(uid)
+            prog = db.get_all_badge_progress(uid)
+            featured = db.get_featured_badges(uid)
+            total_mins = db.get_total_study_minutes(uid)
+            cheers_sent = db.get_cheers_sent(uid)
+            total_raid_dmg = db.get_user_total_raid_damage(uid)
+            rev_streak = int(db.get_setting(uid, "review_streak_count", "0") or 0)
+            return user, earned, prog, featured, total_mins, cheers_sent, total_raid_dmg, rev_streak
+
+        user, earned, prog, featured, total_mins, cheers_sent, total_raid_dmg, rev_streak = (
+            await self.bot.db_worker.run(_snap)
+        )
+        highest_by_key: dict[str, dict] = {}
+        earned_tiers: dict[str, set[int]] = {}
+        for b in earned:
+            key = b["badge_key"]
+            t = int(b.get("tier") or 1)
+            earned_tiers.setdefault(key, set()).add(t)
+            if key not in highest_by_key or t > int(highest_by_key[key].get("tier") or 1):
+                highest_by_key[key] = b
+
+        def _current_val(key: str) -> int:
+            if key == "vanguard":
+                return int(total_raid_dmg)
+            if key == "motivator":
+                return int(cheers_sent)
+            if key == "streak_master":
+                return int(max(user.get("streak") or 0, user.get("longest_streak") or 0))
+            if key == "centurion":
+                return int(total_mins)
+            if key == "review_streak":
+                return int(rev_streak)
+            if key == "the_mint":
+                return int(user.get("total_converted_pts") or 0)
+            if key == "the_broker":
+                return int(prog.get("the_broker_streak", 0))
+            if key == "the_stimulus":
+                return int(user.get("total_coins_spent") or 0)
+            if key in ("initiate", "veteran", "legend"):
+                return int(user.get("prestige") or 0)
+            return int(prog.get(key, 0))
+
+        by_cat: dict[str, list[str]] = {}
+        for key, info in BADGE_REGISTRY.items():
+            cat = info.get("cat", "Unknown")
+            if category and cat != category:
+                continue
+            by_cat.setdefault(cat, [])
+            tiers = info.get("tiers") or [1]
+            unlocked = earned_tiers.get(key, set())
+            next_tier = next((t for t in tiers if t not in unlocked), None)
+            name = info.get("name", key)
+            desc = info.get("desc", "")
+            if next_tier is None:
+                t_label = f" (T{max(tiers)})" if len(tiers) > 1 else ""
+                by_cat[cat].append(f"✅ **{name}**{t_label} — _{desc}_")
+            else:
+                cur = _current_val(key)
+                if key in ("initiate", "veteran", "legend"):
+                    req_p = {"initiate": 1, "veteran": 3, "legend": 5}[key]
+                    by_cat[cat].append(f"⏳ **{name}** (`{cur}/{req_p}`) — _{desc}_")
+                elif next_tier > 1:
+                    by_cat[cat].append(f"⏳ **{name}** (`{cur:,}/{next_tier:,}`) — _{desc}_")
+                else:
+                    by_cat[cat].append(f"🔒 **{name}** — _{desc}_")
+
+        title_suffix = f" — {category}" if category else ""
+        embed = discord.Embed(
+            title=f"📈 Badge Catalog & Progress{title_suffix}",
+            description=f"**{len(highest_by_key)}/{len(BADGE_REGISTRY)}** unique badges unlocked",
+            color=COLOR_GOLD,
+        )
+        for cat, lines in by_cat.items():
+            emoji = BADGE_EMOJIS.get(cat, "🏅")
+            embed.add_field(name=f"{emoji} {cat}", value="\n".join(lines)[:1024], inline=False)
+        embed.set_footer(text=f"Each badge tier unlock awards +{BADGE_UNLOCK_POINTS:,} study points!")
+        return embed, list(highest_by_key.values()), featured
+
+    @app_commands.command(name="badges", description="View your earned badges and progress")
     async def badges_cmd(self, interaction: discord.Interaction):
         if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
             await interaction.response.send_message("Lite mode: RPG features (badges) are disabled for your account.", ephemeral=True)
             return
         uid = interaction.user.id
         (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, interaction.user.display_name)))
-        earned = (await self.bot.db_worker.run(lambda: self.bot.db.get_badges(uid)))
-
-        if not earned:
+        embed, unique_earned, featured = await self._build_badges_embed(uid)
+        if not embed:
+            view = BadgesView(self, uid, [], [], active_tab="earned")
             await interaction.response.send_message(
-                "You haven't earned any badges yet! Keep studying to unlock hidden achievements. 🏅",
-                ephemeral=True
+                "You haven't earned any badges yet! Click **📈 Progress** below to view all badges and your live progress. 🏅",
+                view=view,
+                ephemeral=True,
             )
             return
-
-        by_cat: dict[str, list] = {}
-        for b in earned:
-            info = BADGE_REGISTRY.get(b["badge_key"], {})
-            cat = info.get("cat", "Unknown")
-            if cat not in by_cat:
-                by_cat[cat] = []
-            name = info.get("name", b["badge_key"])
-            tier_str = f" (T{b['tier']})" if b["tier"] > 1 else ""
-            by_cat[cat].append(f"**{name}**{tier_str}")
-
-        embed = discord.Embed(title="🏅 Your Badges", color=COLOR_GOLD)
-        for cat, badges in by_cat.items():
-            emoji = BADGE_EMOJIS.get(cat, "🏅")
-            embed.add_field(name=f"{emoji} {cat}", value="\n".join(badges), inline=True)
-
-        featured = (await self.bot.db_worker.run(lambda: self.bot.db.get_featured_badges(uid)))
-        if featured:
-            feat_names = []
-            for fk in featured:
-                info = BADGE_REGISTRY.get(fk, {})
-                feat_names.append(info.get("name", fk))
-            embed.set_footer(text=f"Featured: {', '.join(feat_names)}")
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        view = BadgesView(self, uid, unique_earned, featured, active_tab="earned")
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     badges_group = app_commands.Group(name="badge", description="Badge management")
+
+    @badges_group.command(name="progress", description="View all badges and your progress toward unlocking them")
+    async def badge_progress_cmd(self, interaction: discord.Interaction):
+        if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("Lite mode: RPG features (badges) are disabled for your account.", ephemeral=True)
+            return
+        uid = interaction.user.id
+        await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, interaction.user.display_name))
+        embed, unique_earned, featured = await self._build_badge_progress_embed(uid)
+        view = BadgesView(self, uid, unique_earned, featured, active_tab="progress")
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     @badges_group.command(name="featured", description="Set your 3 featured profile badges")
     @app_commands.describe(
@@ -369,8 +484,12 @@ class Badges(commands.Cog):
 
         (await self.bot.db_worker.run(lambda: self.bot.db.set_featured_badges(uid, valid)))
         names = [BADGE_REGISTRY.get(k, {}).get("name", k) for k in valid]
+        embed, unique_earned, featured = await self._build_badges_embed(uid)
+        view = BadgesView(self, uid, unique_earned, featured, active_tab="earned")
         await interaction.response.send_message(
             f"Featured badges set: **{', '.join(names)}**",
+            embed=embed,
+            view=view,
             ephemeral=True
         )
 
@@ -381,7 +500,14 @@ class Badges(commands.Cog):
             return
         uid = interaction.user.id
         (await self.bot.db_worker.run(lambda: self.bot.db.set_featured_badges(uid, [])))
-        await interaction.response.send_message("Featured badges cleared.", ephemeral=True)
+        embed, unique_earned, featured = await self._build_badges_embed(uid)
+        view = BadgesView(self, uid, unique_earned, featured, active_tab="earned")
+        await interaction.response.send_message(
+            "Featured badges cleared.",
+            embed=embed,
+            view=view,
+            ephemeral=True,
+        )
 
     async def _autocomplete_badge(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(interaction.user.id, str(interaction.user))))
@@ -406,6 +532,188 @@ class Badges(commands.Cog):
     @set_featured.autocomplete("badge3")
     async def badge3_autocomplete(self, interaction: discord.Interaction, current: str):
         return await self._autocomplete_badge(interaction, current)
+
+
+class _FeaturedBadgeSelect(discord.ui.Select):
+    def __init__(self, cog: Badges, user_id: int, unique_earned: list[dict], featured: list[str], *, category_filter: str | None = None):
+        self.cog = cog
+        self.user_id = user_id
+        self.category_filter = category_filter
+        options = []
+        for b in unique_earned[:25]:
+            key = b["badge_key"]
+            info = BADGE_REGISTRY.get(key, {})
+            name = info.get("name", key)
+            cat = info.get("cat", "Badge")
+            emoji = BADGE_EMOJIS.get(cat, "🏅")
+            desc = info.get("desc", "")
+            options.append(
+                discord.SelectOption(
+                    label=name[:100],
+                    value=key,
+                    description=f"[{cat}] {desc}"[:100],
+                    emoji=emoji,
+                    default=(key in featured),
+                )
+            )
+        super().__init__(
+            placeholder="🏅 Pick up to 3 featured badges for your /profile...",
+            min_values=1,
+            max_values=min(3, len(options)),
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        selected = list(dict.fromkeys(self.values))[:3]
+        await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_featured_badges(self.user_id, selected))
+        embed, unique_earned, featured = await self.cog._build_badges_embed(self.user_id, category=self.category_filter)
+        new_view = BadgesView(self.cog, self.user_id, unique_earned, featured, active_tab="earned", category_filter=self.category_filter)
+        names = [BADGE_REGISTRY.get(k, {}).get("name", k) for k in selected]
+        await interaction.response.edit_message(
+            content=f"🏅 Featured badges updated: **{', '.join(names)}**",
+            embed=embed,
+            view=new_view,
+        )
+
+
+class _BadgeCategoryFilterSelect(discord.ui.Select):
+    def __init__(self, view: "BadgesView", current_cat: str | None, *, row: int = 1):
+        self.parent_view = view
+        options = [
+            discord.SelectOption(
+                label="All Categories",
+                value="__all__",
+                emoji="🏅",
+                default=(current_cat is None),
+            )
+        ]
+        for cat, emoji in BADGE_EMOJIS.items():
+            options.append(
+                discord.SelectOption(
+                    label=cat,
+                    value=cat,
+                    emoji=emoji,
+                    default=(current_cat == cat),
+                )
+            )
+        super().__init__(
+            placeholder="🔍 Filter badges by category...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.parent_view.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        chosen = self.values[0]
+        cat_filter = None if chosen == "__all__" else chosen
+        await self.parent_view._render_tab(interaction, self.parent_view.active_tab, category_filter=cat_filter)
+
+
+class BadgesView(discord.ui.View):
+    def __init__(
+        self,
+        cog: Badges,
+        user_id: int,
+        unique_earned: list[dict],
+        featured: list[str],
+        *,
+        active_tab: str = "earned",
+        category_filter: str | None = None,
+    ):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.active_tab = active_tab
+        self.category_filter = category_filter
+        if unique_earned:
+            self.add_item(_FeaturedBadgeSelect(cog, user_id, unique_earned, featured, category_filter=category_filter))
+            self.add_item(_BadgeCategoryFilterSelect(self, category_filter, row=1))
+        else:
+            self.add_item(_BadgeCategoryFilterSelect(self, category_filter, row=0))
+        self.clear_btn.disabled = not bool(featured)
+        self.earned_btn.style = (
+            discord.ButtonStyle.success if active_tab == "earned" else discord.ButtonStyle.secondary
+        )
+        self.progress_btn.style = (
+            discord.ButtonStyle.success if active_tab == "progress" else discord.ButtonStyle.secondary
+        )
+
+    async def _render_tab(self, interaction: discord.Interaction, tab: str, *, category_filter: str | None = None):
+        if tab == "progress":
+            embed, unique_earned, featured = await self.cog._build_badge_progress_embed(self.user_id, category=category_filter)
+            new_view = BadgesView(self.cog, self.user_id, unique_earned, featured, active_tab="progress", category_filter=category_filter)
+            await interaction.response.edit_message(content=None, embed=embed, view=new_view)
+            return
+        embed, unique_earned, featured = await self.cog._build_badges_embed(self.user_id, category=category_filter)
+        new_view = BadgesView(self.cog, self.user_id, unique_earned, featured, active_tab="earned", category_filter=category_filter)
+        if not embed:
+            await interaction.response.edit_message(
+                content="You haven't earned any badges yet! Click **📈 Progress** to view all badges and your live progress. 🏅",
+                embed=None,
+                view=new_view,
+            )
+            return
+        await interaction.response.edit_message(content=None, embed=embed, view=new_view)
+
+    @discord.ui.button(label="Earned", style=discord.ButtonStyle.success, emoji="🏅", row=2)
+    async def earned_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        await self._render_tab(interaction, "earned", category_filter=self.category_filter)
+
+    @discord.ui.button(label="Progress", style=discord.ButtonStyle.secondary, emoji="📈", row=2)
+    async def progress_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        await self._render_tab(interaction, "progress", category_filter=self.category_filter)
+
+    @discord.ui.button(label="Clear Featured", style=discord.ButtonStyle.secondary, emoji="🧹", row=2)
+    async def clear_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.set_featured_badges(self.user_id, []))
+        embed, unique_earned, featured = await self.cog._build_badges_embed(self.user_id, category=self.category_filter)
+        new_view = BadgesView(self.cog, self.user_id, unique_earned, featured, active_tab="earned", category_filter=self.category_filter)
+        await interaction.response.edit_message(
+            content="🧹 Featured badges cleared.",
+            embed=embed,
+            view=new_view,
+        )
+
+    @discord.ui.button(label="Profile", style=discord.ButtonStyle.secondary, emoji="👤", row=2)
+    async def profile_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        prof_cog = self.cog.bot.cogs.get("Profile")
+        if not prof_cog:
+            await interaction.response.send_message("Profile is unavailable right now.", ephemeral=True)
+            return
+        from cogs.profile import ProfileView
+        embed = await prof_cog._build_profile_embed(interaction.user)
+        await interaction.response.edit_message(
+            content=None,
+            embed=embed,
+            view=ProfileView(prof_cog, self.user_id, interaction.user),
+        )
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=2)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your badges.", ephemeral=True)
+            return
+        await self._render_tab(interaction, self.active_tab, category_filter=self.category_filter)
 
 
 async def setup(bot):

@@ -84,19 +84,7 @@ class Quests(commands.Cog):
                     },
                 )))
 
-    @app_commands.command(name="quests", description="View today's daily quests")
-    async def quests_cmd(self, interaction: discord.Interaction):
-        if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
-            await interaction.response.send_message("Lite mode: RPG features (quests) are disabled for your account.", ephemeral=True)
-            return
-        uid = interaction.user.id
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, interaction.user.display_name)))
-
-        quests = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_quests(uid)))
-        if not quests:
-            (await self.assign_quests_for_user(uid))
-            quests = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_quests(uid)))
-
+    def _build_quests_embed(self, quests: list[dict]) -> discord.Embed:
         embed = discord.Embed(title="📜 Daily Quests", color=COLOR_PRIMARY)
         tier_labels = {1: "Easy", 2: "Medium", 3: "Hard"}
         tier_colors = {1: "🟢", 2: "🟡", 3: "🔴"}
@@ -111,26 +99,56 @@ class Quests(commands.Cog):
             name = pool_entry["name"] if pool_entry else q["quest_key"].replace("_", " ").title()
             desc = pool_entry["desc"] if pool_entry else ""
             reward = TIER_REWARDS.get(q["tier"], 0)
+            target = max(int(q.get("target") or 1), 1)
+            progress = min(int(q.get("progress") or 0), target)
+            pct = int(progress / target * 100)
+            filled = pct // 10
+            bar = "█" * filled + "░" * (10 - filled)
 
             if q["completed"]:
-                status = "✅ Complete!"
+                status = f"`{bar}` ✅ Complete!"
             else:
-                status = f"`{q['progress']}/{q['target']}`"
+                status = f"`{bar}` `{progress}/{target}` ({pct}%)"
 
             embed.add_field(
                 name=f"{tier_colors[q['tier']]} T{q['tier']} ({tier_labels[q['tier']]}) — +{reward} pts",
                 value=f"**{name}**: {desc}\n{status}",
-                inline=False
+                inline=False,
             )
 
-        all_done = all(q["completed"] for q in quests)
+        all_done = bool(quests) and all(q["completed"] for q in quests)
         if all_done:
             embed.set_footer(text=f"🎉 All quests complete! +{ALL_COMPLETE_BONUS_PTS} pts & +{ALL_COMPLETE_BONUS_XP} XP bonus earned!")
         else:
             remaining = sum(1 for q in quests if not q["completed"])
             embed.set_footer(text=f"{remaining} quest(s) remaining • Complete all 3 for a bonus!")
+        return embed
 
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+    async def _can_reroll_today(self, uid: int) -> bool:
+        perks = await self.bot.db_worker.run(lambda: self.bot.db.get_prestige_perks(uid))
+        if "tactician" not in perks:
+            return False
+        today_est = datetime.now(EST).date().isoformat()
+        used = await self.bot.db_worker.run(lambda: self.bot.db.get_setting(uid, QUEST_REROLL_DATE_KEY, ""))
+        return used != today_est
+
+    @app_commands.command(name="quests", description="View today's daily quests")
+    async def quests_cmd(self, interaction: discord.Interaction):
+        if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("Lite mode: RPG features (quests) are disabled for your account.", ephemeral=True)
+            return
+        uid = interaction.user.id
+        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, interaction.user.display_name)))
+
+        quests = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_quests(uid)))
+        if not quests:
+            (await self.assign_quests_for_user(uid))
+            quests = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_quests(uid)))
+
+        embed = self._build_quests_embed(quests)
+        can_reroll = await self._can_reroll_today(uid)
+        view = QuestsView(self, uid, quests, can_reroll=can_reroll)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     quest_group = app_commands.Group(name="quest", description="Quest management")
 
@@ -178,12 +196,124 @@ class Quests(commands.Cog):
             (await self.bot.db_worker.run(lambda: self.bot.db.reroll_quest(uid, tier, new["key"], new["target"])))
             (await self.bot.db_worker.run(lambda: self.bot.db.set_setting(uid, QUEST_REROLL_DATE_KEY, today_est)))
 
+            updated_quests = (await self.bot.db_worker.run(lambda: self.bot.db.get_daily_quests(uid)))
             embed = discord.Embed(
                 title="🔄 Quest Rerolled!",
                 description=f"**T{tier}**: {current['quest_key'].replace('_', ' ').title()} → **{new['name']}**\n{new['desc']}",
                 color=COLOR_ORANGE
             )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            view = QuestsView(self, uid, updated_quests, can_reroll=False)
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+class _RerollTierButton(discord.ui.Button):
+    def __init__(self, cog: Quests, user_id: int, tier: int, *, disabled: bool = False):
+        super().__init__(
+            label=f"Reroll T{tier}",
+            emoji="🎲",
+            style=discord.ButtonStyle.primary,
+            disabled=disabled,
+            row=0,
+        )
+        self.cog = cog
+        self.user_id = user_id
+        self.tier = tier
+
+    async def callback(self, interaction: discord.Interaction):
+        uid = self.user_id
+        async with self.cog.bot.user_locks[uid]:
+            if not await self.cog._can_reroll_today(uid):
+                await interaction.response.send_message(
+                    "You've already used your **Tactician** reroll today (1/day).", ephemeral=True
+                )
+                return
+            quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(uid))
+            current = next((q for q in quests if q["tier"] == self.tier), None)
+            if not current or current["completed"]:
+                await interaction.response.send_message("That quest cannot be rerolled.", ephemeral=True)
+                return
+            pool = QUEST_POOLS[self.tier]
+            candidates = [p for p in pool if p["key"] != current["quest_key"]]
+            if not candidates:
+                await interaction.response.send_message("No alternative quests available.", ephemeral=True)
+                return
+            new = random.choice(candidates)
+            today_est = datetime.now(EST).date().isoformat()
+            await self.cog.bot.db_worker.run(
+                lambda: self.cog.bot.db.reroll_quest(uid, self.tier, new["key"], new["target"])
+            )
+            await self.cog.bot.db_worker.run(
+                lambda: self.cog.bot.db.set_setting(uid, QUEST_REROLL_DATE_KEY, today_est)
+            )
+            updated_quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(uid))
+            embed = self.cog._build_quests_embed(updated_quests)
+            new_view = QuestsView(self.cog, uid, updated_quests, can_reroll=False)
+            await interaction.response.edit_message(
+                content=f"🎲 **Rerolled T{self.tier}** → **{new['name']}**!",
+                embed=embed,
+                view=new_view,
+            )
+
+
+class QuestsView(discord.ui.View):
+    def __init__(self, cog: Quests, user_id: int, quests: list[dict], *, can_reroll: bool = False):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        if can_reroll:
+            for q in quests:
+                self.add_item(
+                    _RerollTierButton(cog, user_id, q["tier"], disabled=bool(q.get("completed")))
+                )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("These quests belong to another user.", ephemeral=True)
+            return False
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("Quests aren't available in Lite Mode.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Raid Boss", emoji="⚔️", style=discord.ButtonStyle.secondary, row=1)
+    async def raid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("This isn't available in Lite Mode.", ephemeral=True)
+            return
+        raid_cog = self.cog.bot.cogs.get("Raid")
+        if not raid_cog or not hasattr(raid_cog, "_build_raid_status_embed"):
+            await interaction.response.send_message("Raid module is unavailable.", ephemeral=True)
+            return
+        boss = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_active_boss())
+        if not boss:
+            await interaction.response.send_message("No active raid boss right now. Check back Monday!", ephemeral=True)
+            return
+        from cogs.raid import RaidView
+        embed = await raid_cog._build_raid_status_embed(self.user_id, boss)
+        view = RaidView(raid_cog, self.user_id, mode="status")
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Points", emoji="💎", style=discord.ButtonStyle.secondary, row=1)
+    async def points_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rewards_cog = self.cog.bot.cogs.get("Rewards")
+        if not rewards_cog or not hasattr(rewards_cog, "_build_points_embed"):
+            await interaction.response.send_message("Rewards module is unavailable.", ephemeral=True)
+            return
+        from cogs.rewards import PointsView
+        embed, page, total_pages = await rewards_cog._build_points_embed(self.user_id, interaction.user, page=0)
+        view = PointsView(rewards_cog, self.user_id, page=page, total_pages=total_pages)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(self.user_id))
+        if not quests:
+            await self.cog.assign_quests_for_user(self.user_id)
+            quests = await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_daily_quests(self.user_id))
+        can_reroll = await self.cog._can_reroll_today(self.user_id)
+        embed = self.cog._build_quests_embed(quests)
+        new_view = QuestsView(self.cog, self.user_id, quests, can_reroll=can_reroll)
+        await interaction.response.edit_message(content=None, embed=embed, view=new_view)
 
 
 async def setup(bot):

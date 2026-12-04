@@ -48,17 +48,13 @@ class Profile(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="profile", description="View your (or someone's) profile")
-    @app_commands.describe(user="User to view (leave blank for yourself)")
-    async def profile_cmd(self, interaction: discord.Interaction, user: discord.User = None):
-        target = user or interaction.user
+    async def _build_profile_embed(self, target: discord.User) -> discord.Embed | None:
         uid = target.id
         is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(uid)
         (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, target.display_name)))
         data = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
         if not data:
-            await interaction.response.send_message("User not found.", ephemeral=True)
-            return
+            return None
 
         prestige = data.get("prestige", 0)
         level = data.get("level", 1)
@@ -66,6 +62,8 @@ class Profile(commands.Cog):
         xp_needed = xp_for_level(level) if level < MAX_LEVEL else 0
         coins = data.get("coins", 0)
         streak = data.get("streak", 0)
+        today_iso = datetime.now(EST).date().isoformat()
+        today_mins = (await self.bot.db_worker.run(lambda: self.bot.db.get_study_minutes_on_date(uid, today_iso)))
         total_mins = (await self.bot.db_worker.run(lambda: self.bot.db.get_total_study_minutes(uid)))
         seasonal_mins = data.get("seasonal_minutes", 0)
         seasonal_rank = seasonal_rank_for_minutes(seasonal_mins)
@@ -78,7 +76,7 @@ class Profile(commands.Cog):
 
         embed = discord.Embed(
             title=" ".join(title_parts),
-            color=int(data["role_color_hex"], 16) if data.get("role_color_hex") else COLOR_PRIMARY
+            color=int(data["role_color_hex"], 16) if data.get("role_color_hex") else COLOR_PRIMARY,
         )
         inv = (await self.bot.db_worker.run(lambda: self.bot.db.get_inventory(uid)))
         has_lb_icon = any(
@@ -86,7 +84,7 @@ class Profile(commands.Cog):
             for it in inv
         )
         thumb = None
-        if has_lb_icon:
+        if has_lb_icon and getattr(target, "display_avatar", None):
             thumb = str(target.display_avatar.replace(size=256).url)
         elif data.get("leaderboard_icon"):
             thumb = data["leaderboard_icon"]
@@ -94,7 +92,6 @@ class Profile(commands.Cog):
             embed.set_thumbnail(url=thumb)
 
         if not is_lite:
-            # XP Bar
             if level < MAX_LEVEL and xp_needed > 0:
                 pct = xp_current / xp_needed
                 bar_len = 15
@@ -102,10 +99,9 @@ class Profile(commands.Cog):
                 bar = "█" * filled + "░" * (bar_len - filled)
                 xp_line = f"Lv.**{level}** `{bar}` {xp_current:,}/{xp_needed:,} XP"
             else:
-                xp_line = f"Lv.**{MAX_LEVEL}** (MAX)" + (f" | Banked: {data.get('banked_xp', 0):,} XP" if data.get('banked_xp') else "")
+                xp_line = f"Lv.**{MAX_LEVEL}** (MAX)" + (f" | Banked: {data.get('banked_xp', 0):,} XP" if data.get("banked_xp") else "")
             embed.add_field(name="⚔️ Level", value=xp_line, inline=False)
 
-        # Freezes
         freezes = (await self.bot.db_worker.run(lambda: self.bot.db.get_freezes(uid)))
         freeze_display = f"{'🧊' * freezes['count']}{'⬜' * (2 - freezes['count'])}" if freezes["count"] > 0 else "None"
 
@@ -114,37 +110,50 @@ class Profile(commands.Cog):
         if not is_lite:
             embed.add_field(name="🪙 Coins", value=str(coins), inline=True)
         embed.add_field(name="💎 Points", value=f"{data['points']:,}", inline=True)
+        embed.add_field(name="📌 Today", value=fmt_mins(today_mins), inline=True)
         embed.add_field(name="⏱️ Total Time", value=fmt_mins(total_mins), inline=True)
-        embed.add_field(name="🏅 Season", value=f"{seasonal_rank} ({fmt_mins(seasonal_mins)})", inline=True)
+        if not is_lite:
+            embed.add_field(name="🏅 Season", value=f"{seasonal_rank} ({fmt_mins(seasonal_mins)})", inline=True)
 
-        # Featured badges
-        featured = (await self.bot.db_worker.run(lambda: self.bot.db.get_featured_badges(uid)))
-        if featured:
-            badge_names = []
-            for bk in featured:
-                info = BADGE_REGISTRY.get(bk, {})
-                cat = info.get("cat", "")
-                emoji = BADGE_EMOJIS.get(cat, "🏅")
-                badge_names.append(f"{emoji} {info.get('name', bk)}")
-            embed.add_field(name="🏅 Badges", value=" • ".join(badge_names), inline=False)
+            cheers = (await self.bot.db_worker.run(lambda: self.bot.db.get_cheers_received(uid)))
+            if cheers > 0:
+                embed.add_field(name="📣 Cheers", value=f"{cheers:,}", inline=True)
+            potions = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_potions(uid)))
+            if potions:
+                p = potions[0]
+                embed.add_field(name="🧪 Active Buff", value=f"**{p['multiplier']}x XP**", inline=True)
 
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            featured = (await self.bot.db_worker.run(lambda: self.bot.db.get_featured_badges(uid)))
+            if featured:
+                badge_names = []
+                for bk in featured:
+                    info = BADGE_REGISTRY.get(bk, {})
+                    cat = info.get("cat", "")
+                    emoji = BADGE_EMOJIS.get(cat, "🏅")
+                    badge_names.append(f"{emoji} {info.get('name', bk)}")
+                embed.add_field(name="🏅 Badges", value=" • ".join(badge_names), inline=False)
 
-    @app_commands.command(name="duo", description="Duo leaderboard (just you and your buddy)")
-    async def duo_cmd(self, interaction: discord.Interaction):
-        """A tiny leaderboard that works in Lite Mode (productivity-only metrics)."""
-        if interaction.user.id not in DUO_LEADERBOARD_USER_IDS:
-            await interaction.response.send_message("This leaderboard isn't available for your account.", ephemeral=True)
+        return embed
+
+    @app_commands.command(name="profile", description="View your (or someone's) profile")
+    @app_commands.describe(user="User to view (leave blank for yourself)")
+    async def profile_cmd(self, interaction: discord.Interaction, user: discord.User = None):
+        target = user or interaction.user
+        embed = await self._build_profile_embed(target)
+        if not embed:
+            await interaction.response.send_message("User not found.", ephemeral=True)
             return
+        view = ProfileView(self, interaction.user.id, target)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
-        await interaction.response.defer(ephemeral=True)
-
+    async def _build_duo_embed(self) -> discord.Embed:
         ids = list(DUO_LEADERBOARD_ORDER)
         users: dict[int, dict] = {}
 
         # Resolve display names where possible (safe for DMs).
+        fetch_fn = getattr(self.bot, "get_user_or_fetch", None)
         for uid in ids:
-            u = await getattr(self.bot, "get_user_or_fetch", lambda _uid: None)(uid)
+            u = (await fetch_fn(uid)) if fetch_fn else None
             display = u.display_name if u else f"User {uid}"
             (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, display)))
             row = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid))) or {"user_id": uid, "username": display}
@@ -227,32 +236,29 @@ class Profile(commands.Cog):
             inline=False,
         )
 
-        embed.set_footer(text="Tip: use /today and /stats for details")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        embed.set_footer(text="Tip: use the buttons below or /today and /stats for details")
+        return embed
 
-    @app_commands.command(name="leaderboard", description="View server leaderboards")
-    @app_commands.describe(category="Which leaderboard to view")
-    @app_commands.choices(category=[
-        app_commands.Choice(name="XP", value="xp"),
-        app_commands.Choice(name="Study Minutes", value="minutes"),
-        app_commands.Choice(name="Streak", value="streak"),
-        app_commands.Choice(name="Seasonal Rank", value="seasonal"),
-        app_commands.Choice(name="Raid Damage", value="raid"),
-    ])
-    async def leaderboard_cmd(self, interaction: discord.Interaction, category: str = "xp"):
-        if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
-            await interaction.response.send_message("Lite mode: RPG features (leaderboards) are disabled for your account.", ephemeral=True)
+    @app_commands.command(name="duo", description="Duo leaderboard (just you and your buddy)")
+    async def duo_cmd(self, interaction: discord.Interaction):
+        """A tiny leaderboard that works in Lite Mode (productivity-only metrics)."""
+        if interaction.user.id not in DUO_LEADERBOARD_USER_IDS:
+            await interaction.response.send_message("This leaderboard isn't available for your account.", ephemeral=True)
             return
-        # Raid leaderboard uses the active boss context rather than lifetime totals.
+
+        await interaction.response.defer(ephemeral=True)
+        embed = await self._build_duo_embed()
+        view = DuoView(self, interaction.user.id)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    async def _build_leaderboard_embed(self, category: str) -> tuple[discord.Embed | None, str | None]:
         if category == "raid":
             boss = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_boss()))
             if not boss:
-                await interaction.response.send_message("No active raid boss.", ephemeral=True)
-                return
+                return None, "No active raid boss."
             lb = (await self.bot.db_worker.run(lambda: self.bot.db.get_raid_leaderboard(boss["id"], limit=15)))
             if not lb:
-                await interaction.response.send_message("No damage dealt yet!", ephemeral=True)
-                return
+                return None, "No damage dealt yet!"
 
             lines = []
             for i, entry in enumerate(lb):
@@ -263,13 +269,11 @@ class Profile(commands.Cog):
             embed = discord.Embed(title="⚔️ Raid Leaderboard", color=COLOR_GOLD)
             embed.description = "\n".join(lines)
             embed.add_field(name="Boss HP", value=fmt_hp(boss["hp_remaining"], boss["hp"]), inline=False)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
+            return embed, None
 
         lb = (await self.bot.db_worker.run(lambda: self.bot.db.get_leaderboard(category, limit=15)))
         if not lb:
-            await interaction.response.send_message("No data for this leaderboard yet.", ephemeral=True)
-            return
+            return None, "No data for this leaderboard yet."
 
         titles = {
             "xp": "🏆 XP Leaderboard",
@@ -303,34 +307,35 @@ class Profile(commands.Cog):
 
         embed = discord.Embed(title=titles.get(category, "Leaderboard"), color=COLOR_GOLD)
         embed.description = "\n".join(lines)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return embed, None
+
+    @app_commands.command(name="leaderboard", description="View server leaderboards")
+    @app_commands.describe(category="Which leaderboard to view")
+    @app_commands.choices(category=[
+        app_commands.Choice(name="XP", value="xp"),
+        app_commands.Choice(name="Study Minutes", value="minutes"),
+        app_commands.Choice(name="Streak", value="streak"),
+        app_commands.Choice(name="Seasonal Rank", value="seasonal"),
+        app_commands.Choice(name="Raid Damage", value="raid"),
+    ])
+    async def leaderboard_cmd(self, interaction: discord.Interaction, category: str = "xp"):
+        if getattr(self.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("Lite mode: RPG features (leaderboards) are disabled for your account.", ephemeral=True)
+            return
+        embed, err = await self._build_leaderboard_embed(category)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        view = LeaderboardView(self, interaction.user.id, category=category)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     @app_commands.command(name="settings", description="Configure your StudyBot settings")
     async def settings_cmd(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         uid = interaction.user.id
-        (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, interaction.user.display_name)))
-        user = (await self.bot.db_worker.run(lambda: self.bot.db.get_user(uid)))
+        from views.forms import PreferencesView, build_settings_embed
 
-        embed = discord.Embed(title="⚙️ Settings", color=COLOR_PRIMARY)
-
-        ghost = "🟢 ON" if user.get("ghost_mode") else "🔴 OFF"
-        cheers = "🔴 Blocked" if user.get("block_cheers") else "🟢 Allowed"
-        embed.add_field(name="👻 Ghost Mode", value=ghost, inline=True)
-        embed.add_field(name="📣 Cheers", value=cheers, inline=True)
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-        dm_lines = []
-        for key, label in DM_TOGGLES.items():
-            enabled = (await self.bot.db_worker.run(lambda: self.bot.db.get_dm_enabled(uid, key)))
-            status = "✅" if enabled else "❌"
-            dm_lines.append(f"{status} {label}")
-        embed.add_field(name="📬 DM Notifications", value="\n".join(dm_lines), inline=False)
-
-        from views.forms import PreferencesView
-        from services.scheduling import DEFAULT_TIMEZONE
-        zone = await self.bot.db_worker.run(self.bot.db.get_setting, uid, "timezone", DEFAULT_TIMEZONE)
-        embed.add_field(name="Timezone", value=zone, inline=False)
+        embed = await build_settings_embed(self.bot, uid, interaction.user.display_name)
         view = PreferencesView(self.bot, uid)
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
@@ -375,6 +380,208 @@ class SettingsView(discord.ui.View):
         label = DM_TOGGLES.get(key, key)
         status = "enabled" if new_val == "1" else "disabled"
         await interaction.response.send_message(f"📬 **{label}** notifications **{status}**.", ephemeral=True)
+
+
+class ProfileView(discord.ui.View):
+    def __init__(self, cog: Profile, viewer_id: int, target: discord.User):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.viewer_id = viewer_id
+        self.target = target
+        is_lite = getattr(cog.bot, "is_lite_user", lambda _uid: False)(viewer_id)
+        if viewer_id == target.id:
+            self.remove_item(self.cheer_btn)
+            if is_lite:
+                self.remove_item(self.badges_btn)
+                self.remove_item(self.inventory_btn)
+        else:
+            self.remove_item(self.badges_btn)
+            self.remove_item(self.stats_btn)
+            self.remove_item(self.inventory_btn)
+            self.remove_item(self.settings_btn)
+            if is_lite:
+                self.remove_item(self.cheer_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.viewer_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Cheer", style=discord.ButtonStyle.success, emoji="📣", row=0)
+    async def cheer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("This isn't available in Lite Mode.", ephemeral=True)
+            return
+        social_cog = self.cog.bot.cogs.get("Social")
+        if social_cog:
+            await social_cog.cheer.callback(social_cog, interaction, self.target)
+        else:
+            await interaction.response.send_message("Social features are currently unavailable.", ephemeral=True)
+
+    @discord.ui.button(label="Badges", style=discord.ButtonStyle.secondary, emoji="🏅", row=0)
+    async def badges_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("Badges aren't available in Lite Mode.", ephemeral=True)
+            return
+        badges_cog = self.cog.bot.cogs.get("Badges")
+        if not badges_cog or not hasattr(badges_cog, "_build_badges_embed"):
+            await interaction.response.send_message("Badges module is unavailable.", ephemeral=True)
+            return
+        from cogs.badges import BadgesView
+        uid = self.viewer_id
+        embed, unique_earned, featured = await badges_cog._build_badges_embed(uid)
+        view = BadgesView(badges_cog, uid, unique_earned, featured, active_tab="earned")
+        if not embed:
+            await interaction.response.edit_message(
+                content="You haven't earned any badges yet! Click **📈 Progress** below to view all badges and your live progress. 🏅",
+                embed=None,
+                view=view,
+            )
+            return
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        stats_cog = self.cog.bot.cogs.get("Stats")
+        if not stats_cog or not hasattr(stats_cog, "_build_stats_embed"):
+            await interaction.response.send_message("Stats module is unavailable.", ephemeral=True)
+            return
+        from cogs.stats import StatsDashboardView
+        uid = self.viewer_id
+        embed = await stats_cog._build_stats_embed(interaction, uid)
+        view = StatsDashboardView(stats_cog, uid, active_tab="overview")
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Inventory", style=discord.ButtonStyle.secondary, emoji="🎒", row=0)
+    async def inventory_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if getattr(self.cog.bot, "is_lite_user", lambda _uid: False)(interaction.user.id):
+            await interaction.response.send_message("This isn't available in Lite Mode.", ephemeral=True)
+            return
+        econ_cog = self.cog.bot.cogs.get("Economy")
+        if not econ_cog or not hasattr(econ_cog, "_build_inventory_embed"):
+            await interaction.response.send_message("Economy module is unavailable.", ephemeral=True)
+            return
+        from cogs.economy import InventoryView
+        uid = self.viewer_id
+        embed, items = await econ_cog._build_inventory_embed(uid)
+        view = InventoryView(econ_cog, uid, items)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, emoji="⚙️", row=1)
+    async def settings_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import PreferencesView, build_settings_embed
+        uid = self.viewer_id
+        embed = await build_settings_embed(self.cog.bot, uid, getattr(interaction.user, "display_name", None))
+        view = PreferencesView(self.cog.bot, uid)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=1)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_profile_embed(self.target)
+        if not embed:
+            await interaction.response.send_message("User not found.", ephemeral=True)
+            return
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+class DuoView(discord.ui.View):
+    def __init__(self, cog: Profile, user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="My Stats", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
+    async def stats_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        stats_cog = self.cog.bot.cogs.get("Stats")
+        if not stats_cog or not hasattr(stats_cog, "_build_stats_embed"):
+            await interaction.response.send_message("Stats module is unavailable.", ephemeral=True)
+            return
+        from cogs.stats import StatsDashboardView
+        embed = await stats_cog._build_stats_embed(interaction, self.user_id)
+        view = StatsDashboardView(stats_cog, self.user_id, active_tab="overview")
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.primary, emoji="🔄", row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_duo_embed()
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+class LeaderboardView(discord.ui.View):
+    def __init__(self, cog: Profile, user_id: int, category: str = "xp"):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+        self.category = category
+        self._sync_styles()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your leaderboard view.", ephemeral=True)
+            return False
+        return True
+
+    def _sync_styles(self):
+        mapping = {
+            "xp": self.xp_btn,
+            "minutes": self.mins_btn,
+            "streak": self.streak_btn,
+            "seasonal": self.season_btn,
+            "raid": self.raid_btn,
+        }
+        for key, btn in mapping.items():
+            btn.style = discord.ButtonStyle.success if self.category == key else discord.ButtonStyle.secondary
+
+    async def _switch(self, interaction: discord.Interaction, category: str):
+        embed, err = await self.cog._build_leaderboard_embed(category)
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        self.category = category
+        self._sync_styles()
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="XP", style=discord.ButtonStyle.secondary, emoji="🏆", row=0)
+    async def xp_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "xp")
+
+    @discord.ui.button(label="Minutes", style=discord.ButtonStyle.secondary, emoji="⏱️", row=0)
+    async def mins_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "minutes")
+
+    @discord.ui.button(label="Streak", style=discord.ButtonStyle.secondary, emoji="🔥", row=0)
+    async def streak_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "streak")
+
+    @discord.ui.button(label="Season", style=discord.ButtonStyle.secondary, emoji="🏅", row=0)
+    async def season_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "seasonal")
+
+    @discord.ui.button(label="Raid", style=discord.ButtonStyle.secondary, emoji="⚔️", row=0)
+    async def raid_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, "raid")
+
+    @discord.ui.button(label="My Profile", style=discord.ButtonStyle.secondary, emoji="👤", row=1)
+    async def profile_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.cog._build_profile_embed(interaction.user)
+        if not embed:
+            await interaction.response.send_message("Profile not found.", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            embed=embed,
+            view=ProfileView(self.cog, self.user_id, interaction.user),
+        )
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.primary, emoji="🔄", row=1)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._switch(interaction, self.category)
 
 
 async def setup(bot):

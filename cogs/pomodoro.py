@@ -15,6 +15,7 @@ from constants import (
 )
 from utils import fmt_mins, parse_stored, utcnow_naive
 from views.persistent import bind_buttons
+from views.today import QuickPomoModal
 
 log = logging.getLogger("StudyBot.Pomodoro")
 
@@ -50,7 +51,12 @@ class PomodoroSoloView(discord.ui.View):
     @discord.ui.button(label="Status", style=discord.ButtonStyle.secondary, emoji="📊", row=0)
     async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         pomo = (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_active_pomodoro(interaction.user.id)))
-        await interaction.response.send_message(embed=build_pomo_embed(pomo), ephemeral=True)
+        if interaction.message is not None:
+            await interaction.response.edit_message(embed=build_pomo_embed(pomo), view=PomodoroSoloView(self.cog))
+            return
+        await interaction.response.send_message(
+            embed=build_pomo_embed(pomo), view=PomodoroSoloView(self.cog), ephemeral=True
+        )
 
     @discord.ui.button(label="Skip phase", style=discord.ButtonStyle.primary, emoji="⏭️", row=0)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -66,12 +72,82 @@ class PomodoroSoloView(discord.ui.View):
         embed = discord.Embed(title="⏭️ Phase Skipped!", color=0x5865F2)
         if new_pomo:
             phase_map = {"work": "🔴 Focus", "break": "☕ Break", "long_break": "🏖️ Long Break"}
-            embed.add_field(name="Now", value=phase_map.get(new_pomo["current_phase"], "—"))
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            embed.add_field(name="Now", value=phase_map.get(new_pomo["current_phase"], "—"), inline=True)
+            embed.add_field(name="Cycles Done", value=str(new_pomo.get("total_cycles", 0)), inline=True)
+        if interaction.message is not None and new_pomo:
+            try:
+                await interaction.message.edit(
+                    embed=build_pomo_embed(new_pomo),
+                    view=PomodoroSoloView(self.cog),
+                )
+            except Exception:
+                pass
+        await interaction.followup.send(
+            embed=embed,
+            view=PomodoroSoloView(self.cog) if new_pomo else None,
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Add Note", style=discord.ButtonStyle.secondary, emoji="📝", row=0)
+    async def note_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        study_cog = self.cog.bot.cogs.get("Study")
+        session = (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_active_session(uid)))
+        if not study_cog or not session:
+            await interaction.response.send_message("❌ No linked study session found.", ephemeral=True)
+            return
+        from cogs.study import SessionNoteModal
+        await interaction.response.send_modal(SessionNoteModal(study_cog, uid, session["id"]))
+
+    @discord.ui.button(label="Switch Topic", style=discord.ButtonStyle.secondary, emoji="🔀", row=0)
+    async def switch_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        study_cog = self.cog.bot.cogs.get("Study")
+        session = (await self.cog.bot.db_worker.run(lambda: self.cog.bot.db.get_active_session(uid)))
+        if not study_cog or not session:
+            await interaction.response.send_message("❌ No linked study session found.", ephemeral=True)
+            return
+        from cogs.study import SessionSwitchModal
+        await interaction.response.send_modal(SessionSwitchModal(study_cog, uid, session["id"]))
 
     @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, emoji="⏹️", row=0)
     async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.cog._pomodoro_stop_from_button(interaction)
+
+
+class NoActivePomodoroView(discord.ui.View):
+    def __init__(self, cog: "Pomodoro", user_id: int):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Not your view.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Start Pomodoro", style=discord.ButtonStyle.success, emoji="🍅", row=0)
+    async def start_pomo_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.today import QuickPomoModal
+        await interaction.response.send_modal(QuickPomoModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Start Studying", style=discord.ButtonStyle.primary, emoji="▶️", row=0)
+    async def start_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(StartStudyModal(self.cog.bot, self.user_id))
+
+    @discord.ui.button(label="Study History", style=discord.ButtonStyle.secondary, emoji="📜", row=0)
+    async def history_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        study_cog = self.cog.bot.cogs.get("Study")
+        if not study_cog or not hasattr(study_cog, "_build_study_history_embed"):
+            await interaction.response.send_message("Study cog unavailable.", ephemeral=True)
+            return
+        from cogs.study import StudyHistoryView
+        embed, sessions, page, total_pages = await study_cog._build_study_history_embed(self.user_id, page=0)
+        view = StudyHistoryView(study_cog, self.user_id, sessions, page=page, total_pages=total_pages)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
 
 
 class GroupLobbyWaitingView(discord.ui.View):
@@ -394,6 +470,126 @@ class GroupJoinedView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=GroupJoinedView(self.cog, self.lobby_id, self.code_display))
 
 
+class GroupStatusView(discord.ui.View):
+    """Interactive controls for /group_pomo status (Refresh, Begin/Vote when waiting, Leave)."""
+
+    def __init__(self, cog: "Pomodoro", user_id: int, lobby: dict):
+        super().__init__(timeout=900)
+        self.cog = cog
+        self.user_id = int(user_id)
+        self.lobby_id = int(lobby["id"])
+        is_waiting = lobby.get("state") == "waiting"
+        is_host = int(lobby.get("host_id") or 0) == self.user_id
+        if not (is_waiting and is_host):
+            self.remove_item(self.begin_btn)
+        if not is_waiting:
+            self.remove_item(self.vote_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("Run `/group_pomo status` to manage your own lobby status.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄", row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        lobby = await self.cog.bot.db_worker.run(self.cog.bot.db.get_user_group_lobby, self.user_id)
+        if not lobby or int(lobby["id"]) != self.lobby_id:
+            await interaction.response.edit_message(
+                embed=discord.Embed(
+                    title="🍅 Group Lobby Ended",
+                    description="You are no longer in this group Pomodoro lobby.",
+                    color=0x747F8D,
+                ),
+                view=None,
+            )
+            return
+        embed = await self.cog._build_group_status_embed(lobby)
+        await interaction.response.edit_message(
+            embed=embed,
+            view=GroupStatusView(self.cog, self.user_id, lobby),
+        )
+
+    @discord.ui.button(label="Begin Session", style=discord.ButtonStyle.success, emoji="▶️", row=0)
+    async def begin_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        lobby = await self.cog.bot.db_worker.run(self.cog.bot.db.get_user_group_lobby, self.user_id)
+        if not lobby or int(lobby["id"]) != self.lobby_id:
+            await interaction.response.send_message("You're no longer in this lobby.", ephemeral=True)
+            return
+        if int(lobby["host_id"]) != self.user_id:
+            await interaction.response.send_message("Only the host can start the session.", ephemeral=True)
+            return
+        if lobby.get("state") != "waiting":
+            await interaction.response.send_message("Session already started.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self.cog._execute_group_begin(interaction, lobby, edit_message=False)
+        lobby_now = await self.cog.bot.db_worker.run(self.cog.bot.db.get_group_lobby_by_id, self.lobby_id)
+        if lobby_now:
+            try:
+                await interaction.edit_original_response(
+                    embed=await self.cog._build_group_status_embed(lobby_now),
+                    view=GroupStatusView(self.cog, self.user_id, lobby_now),
+                )
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Vote to Start", style=discord.ButtonStyle.primary, emoji="🗳️", row=0)
+    async def vote_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        lobby = await self.cog.bot.db_worker.run(self.cog.bot.db.get_user_group_lobby, self.user_id)
+        if not lobby or int(lobby["id"]) != self.lobby_id or lobby.get("state") != "waiting":
+            await interaction.response.send_message("This lobby is no longer waiting for votes.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self.cog.bot.db_worker.run(self.cog.bot.db.vote_start_group_lobby, self.lobby_id, self.user_id)
+        members = await self.cog.bot.db_worker.run(self.cog.bot.db.get_group_members, self.lobby_id)
+        n = len(members)
+        votes = await self.cog.bot.db_worker.run(self.cog.bot.db.get_group_lobby_vote_count, self.lobby_id)
+        needed = (n // 2) + 1
+        if n >= 3 and votes >= needed:
+            lobby_check = await self.cog.bot.db_worker.run(self.cog.bot.db.get_group_lobby_by_id, self.lobby_id)
+            if lobby_check and lobby_check.get("state") == "waiting":
+                await self.cog._execute_group_begin(interaction, lobby_check, edit_message=False)
+        lobby_now = await self.cog.bot.db_worker.run(self.cog.bot.db.get_group_lobby_by_id, self.lobby_id)
+        if lobby_now:
+            try:
+                await interaction.edit_original_response(
+                    embed=await self.cog._build_group_status_embed(lobby_now),
+                    view=GroupStatusView(self.cog, self.user_id, lobby_now),
+                )
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Leave Lobby", style=discord.ButtonStyle.danger, emoji="🚪", row=0)
+    async def leave_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = self.user_id
+        ug = await self.cog.bot.db_worker.run(self.cog.bot.db.get_user_group_lobby, uid)
+        if not ug or int(ug["id"]) != self.lobby_id:
+            await interaction.response.send_message("You're not in this lobby.", ephemeral=True)
+            return
+        session = None
+        async with self.cog.bot.user_locks[uid]:
+            await self.cog.bot.db_worker.run(self.cog.bot.db.leave_group_lobby, uid)
+            study_cog = self.cog.bot.cogs.get("Study")
+            if study_cog:
+                study_cog._cancel_live_task(uid)
+                study_cog._cancel_motivation_task(uid)
+                study_cog._cancel_inactivity_monitor(uid)
+                study_cog._session_panel_views.pop(uid, None)
+            session = await self.cog.bot.db_worker.run(self.cog.bot.db.end_session, uid)
+            if session and session["duration_minutes"] >= 5 and study_cog:
+                await study_cog._process_session_rewards(uid, session)
+        note = _group_leave_reward_note(session)
+        await interaction.response.edit_message(
+            embed=discord.Embed(
+                title="👋 Left Group Pomodoro",
+                description="Your study time has been saved." + note,
+                color=0x747F8D,
+            ),
+            view=None,
+        )
+
+
 class CancelAutostartView(discord.ui.View):
     def __init__(self, cog: "Pomodoro", lobby_id: int, host_id: int):
         super().__init__(timeout=5 * 60)
@@ -444,6 +640,7 @@ def build_pomo_embed(pomo: dict, *, live: bool = True) -> discord.Embed:
         icon = "🟢"
 
     embed = discord.Embed(title=title, color=color)
+    embed.add_field(name="📚 Subject", value=pomo.get("subject") or "General", inline=True)
     embed.add_field(name="Phase", value=f"{icon} {phase.replace('_', ' ').title()}", inline=True)
     embed.add_field(name="Duration", value=fmt_mins(duration), inline=True)
     embed.add_field(name="Cycles Done", value=str(cycle), inline=True)
@@ -911,8 +1108,9 @@ class Pomodoro(commands.Cog):
         if session and session.get("id") and session.get("duration_minutes", 0) >= 5:
             from cogs.study import SessionRatingView, format_loot_summary
 
+            is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(uid)
             loot_line = format_loot_summary(loot_drops)
-            if loot_line:
+            if loot_line and not is_lite:
                 embed.add_field(name="🎁 Lucky loot (this session)", value=loot_line, inline=False)
             suggested_break = min(max(total_focus // 5, 5), 30)
             embed.set_footer(
@@ -1127,6 +1325,33 @@ class Pomodoro(commands.Cog):
 
     pomo = app_commands.Group(name="pomodoro", description="Pomodoro timer — auto cycles with DMs")
 
+    async def _subject_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        uid = interaction.user.id
+        needle = (current or "").strip().lower()
+        seen: dict[str, int] = {}
+        try:
+            sessions = await self.bot.db_worker.run(self.bot.db.get_user_sessions, uid, 50)
+            blocks = await self.bot.db_worker.run(self.bot.db.get_user_schedule, uid)
+            for s in (sessions or []):
+                subj = (s.get("subject") or "General").strip()
+                if subj:
+                    seen[subj] = seen.get(subj, 0) + 1
+            for b in (blocks or []):
+                subj = (b.get("subject") or "").strip()
+                if subj and subj not in seen:
+                    seen[subj] = 1
+        except Exception:
+            pass
+        sorted_subjects = sorted(seen.keys(), key=lambda x: (-seen[x], x))
+        choices = []
+        for subj in sorted_subjects:
+            if not needle or needle in subj.lower():
+                label = f"{subj} ({seen[subj]}×)" if seen[subj] > 1 else subj
+                choices.append(app_commands.Choice(name=label[:100], value=subj[:100]))
+        return choices[:25]
+
     @pomo.command(name="start", description="Start a solo Pomodoro session")
     @app_commands.describe(
         work="Focus duration in minutes (default 25)",
@@ -1146,8 +1371,14 @@ class Pomodoro(commands.Cog):
         async with self.bot.user_locks[uid]:
             (await self.bot.db_worker.run(lambda: self.bot.db.ensure_user(uid, str(interaction.user))))
 
-            if (await self.bot.db_worker.run(lambda: self.bot.db.get_active_pomodoro(uid))):
-                await interaction.followup.send("You already have an active Pomodoro. Use `/pomodoro stop` first.", ephemeral=True)
+            active_pomo = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_pomodoro(uid)))
+            if active_pomo:
+                await interaction.followup.send(
+                    "You already have an active Pomodoro. Use `/pomodoro stop` first.",
+                    embed=build_pomo_embed(active_pomo),
+                    view=PomodoroSoloView(self),
+                    ephemeral=True,
+                )
                 return
             # Allow solo Pomodoro to start even if the user is already studying or waiting in a group lobby.
             # We'll auto-end the personal study session (and award rewards) so the Pomodoro session starts cleanly.
@@ -1186,16 +1417,30 @@ class Pomodoro(commands.Cog):
         embed.add_field(name="🏖️ Long Break", value=f"Every 4 cycles · {fmt_mins(long_break)}", inline=True)
         embed.add_field(name="⏳ First break in", value=f"<t:{end_unix}:R>", inline=False)
         embed.set_footer(text="I'll DM you at every phase transition! • /pomodoro status")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, view=PomodoroSoloView(self), ephemeral=True)
         self._schedule_phase(uid, work * 60)
+
+    @pomo_start.autocomplete("subject")
+    async def pomo_start_subject_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._subject_autocomplete(interaction, current)
 
     @pomo.command(name="status", description="Check your current Pomodoro phase")
     async def pomo_status(self, interaction: discord.Interaction):
         pomo = (await self.bot.db_worker.run(lambda: self.bot.db.get_active_pomodoro(interaction.user.id)))
         if not pomo:
-            await interaction.response.send_message("📭 No active Pomodoro. Start one with `/pomodoro start`!", ephemeral=True)
+            await interaction.response.send_message(
+                "📭 No active Pomodoro. Start one with `/pomodoro start`!",
+                view=NoActivePomodoroView(self, interaction.user.id),
+                ephemeral=True,
+            )
             return
-        await interaction.response.send_message(embed=build_pomo_embed(pomo), ephemeral=True)
+        await interaction.response.send_message(
+            embed=build_pomo_embed(pomo),
+            view=PomodoroSoloView(self),
+            ephemeral=True,
+        )
 
     @pomo.command(name="skip", description="Skip the current phase")
     async def pomo_skip(self, interaction: discord.Interaction):
@@ -1210,8 +1455,13 @@ class Pomodoro(commands.Cog):
         embed = discord.Embed(title="⏭️ Phase Skipped!", color=0x5865F2)
         if new_pomo:
             phase_map = {"work": "🔴 Focus", "break": "☕ Break", "long_break": "🏖️ Long Break"}
-            embed.add_field(name="Now", value=phase_map.get(new_pomo["current_phase"], "—"))
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            embed.add_field(name="Now", value=phase_map.get(new_pomo["current_phase"], "—"), inline=True)
+            embed.add_field(name="Cycles Done", value=str(new_pomo.get("total_cycles", 0)), inline=True)
+        await interaction.followup.send(
+            embed=embed,
+            view=PomodoroSoloView(self) if new_pomo else None,
+            ephemeral=True,
+        )
 
     @pomo.command(name="stop", description="Stop your Pomodoro session")
     async def pomo_stop(self, interaction: discord.Interaction):
@@ -1247,8 +1497,9 @@ class Pomodoro(commands.Cog):
 
         if session and session.get("id") and session.get("duration_minutes", 0) >= 5:
             from cogs.study import SessionRatingView, format_loot_summary
+            is_lite = getattr(self.bot, "is_lite_user", lambda _uid: False)(uid)
             loot_line = format_loot_summary(loot_drops)
-            if loot_line:
+            if loot_line and not is_lite:
                 embed.add_field(name="🎁 Lucky loot (this session)", value=loot_line, inline=False)
             suggested_break = min(max(total_focus // 5, 5), 30)
             embed.set_footer(
@@ -1308,6 +1559,12 @@ class Pomodoro(commands.Cog):
         # Schedule auto-start (1 hour after creation, if 2+ people).
         self._ensure_group_autostart(result["id"])
 
+    @group_start.autocomplete("subject")
+    async def group_start_subject_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await self._subject_autocomplete(interaction, current)
+
     @group.command(name="join", description="Join a Group Pomodoro with a code")
     @app_commands.describe(code="The 6-character lobby code")
     async def group_join(self, interaction: discord.Interaction, code: str):
@@ -1329,13 +1586,18 @@ class Pomodoro(commands.Cog):
                 return
 
         members = (await self.bot.db_worker.run(lambda: self.bot.db.get_group_members(result["id"])))
+        roster = self._group_member_display_lines(members, result["host_id"])
+        code_upper = str(code).upper()
         embed = discord.Embed(
-            title=f"🍅 Joined Group Pomodoro!",
-            description=f"**{result.get('subject', 'Study Group')}** · Code: `{code.upper()}`\n"
+            title="🍅 Joined Group Pomodoro!",
+            description=f"**{result.get('subject', 'Study Group')}** · Code: `{code_upper}`\n"
                         f"Members: {len(members)}/10",
             color=BREAK_COLOR
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        embed.add_field(name="Who's in", value=roster, inline=False)
+        embed.set_footer(text="Buttons below — or use /group_pomo leave · /group_pomo status")
+        view = GroupJoinedView(self, result["id"], code_upper)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     @group.command(name="begin", description="Start the Group Pomodoro (host only)")
     async def group_begin(self, interaction: discord.Interaction):
@@ -1383,13 +1645,7 @@ class Pomodoro(commands.Cog):
         )
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @group.command(name="status", description="Check group lobby status")
-    async def group_status(self, interaction: discord.Interaction):
-        lobby = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_group_lobby(interaction.user.id)))
-        if not lobby:
-            await interaction.response.send_message("You're not in a lobby.", ephemeral=True)
-            return
-
+    async def _build_group_status_embed(self, lobby: dict) -> discord.Embed:
         members = (await self.bot.db_worker.run(lambda: self.bot.db.get_group_members(lobby["id"])))
         member_names = []
         for m in members:
@@ -1400,13 +1656,26 @@ class Pomodoro(commands.Cog):
 
         embed = discord.Embed(
             title=f"🍅 Group Pomodoro — {lobby.get('subject', 'Study Group')}",
+            description=(
+                f"**Settings:** {lobby.get('work_mins', 25)}/{lobby.get('break_mins', 5)}/"
+                f"{lobby.get('long_break_mins', 15)} min · {lobby.get('cycles', 4)} cycles"
+            ),
             color=WORK_COLOR if lobby.get("current_phase") == "work" else BREAK_COLOR
         )
         embed.add_field(name="Code", value=f"`{lobby['code']}`", inline=True)
         embed.add_field(name="State", value=lobby["state"].title(), inline=True)
         embed.add_field(name="Phase", value=lobby.get("current_phase", "waiting").replace("_", " ").title(), inline=True)
         embed.add_field(name="Cycle", value=f"{lobby.get('current_cycle', 0)}/{lobby['cycles']}", inline=True)
-        embed.add_field(name=f"Members ({len(members)}/10)", value="\n".join(member_names), inline=False)
+        if lobby.get("state") == "waiting":
+            votes = (await self.bot.db_worker.run(lambda: self.bot.db.get_group_lobby_vote_count(lobby["id"])))
+            n = len(members)
+            needed = (n // 2) + 1
+            embed.add_field(
+                name="🗳️ Votes",
+                value=f"{votes}/{needed} (3+ needed)" if n < 3 else f"{votes}/{needed}",
+                inline=True,
+            )
+        embed.add_field(name=f"Members ({len(members)}/10)", value="\n".join(member_names) or "_None_", inline=False)
 
         # Time remaining (only meaningful once active with phase_started_at)
         if lobby.get("state") == "active" and lobby.get("phase_started_at"):
@@ -1424,7 +1693,18 @@ class Pomodoro(commands.Cog):
             except Exception:
                 pass
 
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return embed
+
+    @group.command(name="status", description="Check group lobby status")
+    async def group_status(self, interaction: discord.Interaction):
+        lobby = (await self.bot.db_worker.run(lambda: self.bot.db.get_user_group_lobby(interaction.user.id)))
+        if not lobby:
+            await interaction.response.send_message("You're not in a lobby.", ephemeral=True)
+            return
+
+        embed = await self._build_group_status_embed(lobby)
+        view = GroupStatusView(self, interaction.user.id, lobby)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     # ── Group phase scheduling ────────────────────────────────────────────────
 

@@ -33,6 +33,51 @@ class MessageReminderModal(OwnedModal):
         await cog.save_reminder(interaction, fire_at, message)
 
 
+class StudyEventCreatedView(discord.ui.View):
+    def __init__(self, bot, user_id: int, subject: str, duration: int = 60):
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.user_id = user_id
+        self.subject = subject
+        self.duration = duration
+
+    @discord.ui.button(label="Start Group Pomodoro", emoji="🍅", style=discord.ButtonStyle.success)
+    async def start_group_pomo_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await reply(interaction, "Only the event creator can use this quick-start button.")
+            return
+        pomo_cog = getattr(self.bot, "get_cog", lambda _n: None)("Pomodoro") or getattr(self.bot, "cogs", {}).get("Pomodoro")
+        if not pomo_cog:
+            await reply(interaction, "Pomodoro cog is not loaded.")
+            return
+        cycles = max(1, min(12, round(self.duration / 25)))
+        await pomo_cog.group_start.callback(pomo_cog, interaction, work=25, short_break=5, long_break=15, cycles=cycles, subject=self.subject)
+
+    @discord.ui.button(label="Start Solo Study", emoji="▶️", style=discord.ButtonStyle.primary)
+    async def start_solo_study_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await reply(interaction, "Only the event creator can use this quick-start button.")
+            return
+        from views.forms import StartStudyModal
+        await interaction.response.send_modal(
+            StartStudyModal(self.bot, interaction.user.id, default_subject=self.subject)
+        )
+
+    @discord.ui.button(label="Set Reminder", emoji="⏰", style=discord.ButtonStyle.secondary)
+    async def remind_event_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            await reply(interaction, "Only the event creator can use this quick-start button.")
+            return
+        rem_cog = getattr(self.bot, "get_cog", lambda _n: None)("Reminders") or getattr(self.bot, "cogs", {}).get("Reminders")
+        if not rem_cog:
+            await reply(interaction, "Reminders cog is not loaded.")
+            return
+        from cogs.reminders import AddReminderModal
+        await interaction.response.send_modal(
+            AddReminderModal(rem_cog, interaction.user.id, default_message=f"Study Event: {self.subject}"[:200])
+        )
+
+
 class Planning(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -87,7 +132,11 @@ class Planning(commands.Cog):
         except discord.HTTPException:
             await reply(interaction, "Discord couldn't create the event. Check the time and channel and try again.")
             return
-        await reply(interaction, f"Study event created: {event.url}\nRSVP in Discord, then start a group Pomodoro when it's time.")
+        await reply(
+            interaction,
+            f"Study event created: {event.url}\nRSVP in Discord, then start a group Pomodoro when it's time.",
+            view=StudyEventCreatedView(self.bot, interaction.user.id, subject, duration),
+        )
 
     @plan.command(name="poll", description="Vote on a study subject or meeting time")
     @app_commands.describe(question="What should the group decide?", choices="2–10 choices separated by |", hours="How long voting stays open", multiple="Allow more than one choice")
